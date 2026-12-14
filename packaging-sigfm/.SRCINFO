@@ -1,0 +1,35 @@
+pkgbase = libfprint-goodix-521d-sigfm
+	pkgdesc = SIGFM matching build of libfprint for the Goodix 521d fingerprint sensor
+	pkgver = 1.94.1
+	pkgrel = 14
+	url = https://gitlab.com/varun-murkar/goodix-521d-sigfm
+	arch = x86_64
+	license = LGPL-2.1-or-later
+	makedepends = git
+	makedepends = glib2-devel
+	makedepends = gobject-introspection
+	makedepends = gtk-doc
+	makedepends = meson
+	makedepends = cmake
+	makedepends = pkgconf
+	makedepends = systemd
+	depends = glib2>=2.68
+	depends = glibc
+	depends = libgcc
+	depends = libgudev
+	depends = libgusb>=0.3.0
+	depends = nss
+	depends = openssl
+	depends = pixman
+	provides = libfprint
+	provides = libfprint-2.so
+	provides = libfprint-goodix-521d
+	conflicts = libfprint
+	conflicts = libfprint-goodix-521d
+	conflicts = libfprint-goodix-521d-debug
+	source = git+https://github.com/infinytum/libfprint.git#commit=5e14af7f136265383ca27756455f00954eef5db1
+	source = 0002-goodix52xd-sigfm.patch
+	sha256sums = SKIP
+	sha256sums = 1664bd9a2cc3a7c64506f775c276167e78977d1ca788f096398efe9798223d8a
+
+pkgname = libfprint-goodix-521d-sigfm

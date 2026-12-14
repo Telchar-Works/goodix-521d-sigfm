@@ -1,0 +1,37 @@
+# Maintainer: Varun Murkar <hello@varunmurkar.com>
+#
+# SIGFM matching build for the Goodix 521d. This keeps the 521d transport,
+# firmware/PSK handling and raw 64x80 capture, but replaces BZ3 with 16-frame
+# SIGFM enrollment and still-finger burst verification.
+pkgname=libfprint-goodix-521d-sigfm
+_pkgdirname=libfprint
+pkgver=1.94.1
+pkgrel=14
+pkgdesc="SIGFM matching build of libfprint for the Goodix 521d fingerprint sensor"
+arch=(x86_64)
+url="https://gitlab.com/varun-murkar/goodix-521d-sigfm"
+license=(LGPL-2.1-or-later)
+depends=('glib2>=2.68' glibc libgcc libgudev 'libgusb>=0.3.0' nss openssl pixman)
+makedepends=(git glib2-devel gobject-introspection gtk-doc meson cmake pkgconf systemd)
+provides=(libfprint libfprint-2.so libfprint-goodix-521d)
+conflicts=(libfprint libfprint-goodix-521d libfprint-goodix-521d-debug)
+source=("git+https://github.com/infinytum/libfprint.git#commit=5e14af7f136265383ca27756455f00954eef5db1"
+        '0002-goodix52xd-sigfm.patch')
+sha256sums=('SKIP'
+            '1664bd9a2cc3a7c64506f775c276167e78977d1ca788f096398efe9798223d8a')
+
+prepare() {
+  sed -i "/common_cflags = cc.get_supported_arguments(\[/a \    '-Wno-incompatible-pointer-types'," "${_pkgdirname}/meson.build"
+  # The patch is against the source repository root; makepkg's $srcdir
+  # contains the checkout in the libfprint/ subdirectory.
+  patch -Np1 -d "$_pkgdirname" -i "$srcdir/0002-goodix52xd-sigfm.patch"
+}
+
+build() {
+  CFLAGS="$CFLAGS -Wno-incompatible-pointer-types" arch-meson "$_pkgdirname" build
+  ninja -C build
+}
+
+package() {
+  DESTDIR="$pkgdir" meson install -C build
+}

@@ -1,0 +1,22 @@
+# Local biometric capture data - never commit
+captures/
+*.raw
+*.frm
+*.fprint
+*.template
+
+# Build outputs
+target/
+pkg/
+packaging/src/
+packaging-sigfm/src/
+packaging-sigfm/libfprint/
+packaging/libfprint/
+*.pkg.tar.*
+build/
+
+# Local tooling and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp

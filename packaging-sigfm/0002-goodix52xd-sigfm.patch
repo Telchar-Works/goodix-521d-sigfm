@@ -1,0 +1,4038 @@
+diff --git i/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
+index e928e76..ebde927 100644
+--- i/libfprint/drivers/goodixtls/goodix.c
++++ w/libfprint/drivers/goodixtls/goodix.c
+@@ -1047,6 +1047,15 @@ void goodix_reset_state(FpDevice* dev)
+     priv->user_data = NULL;
+ }
+ 
++gboolean goodix_command_in_flight(FpDevice* dev, guint8 cmd)
++{
++    FpiDeviceGoodixTls* self = FPI_DEVICE_GOODIXTLS(dev);
++    FpiDeviceGoodixTlsPrivate* priv =
++        fpi_device_goodixtls_get_instance_private(self);
++
++    return priv->cmd == cmd && (priv->ack || priv->reply);
++}
++
+ gboolean goodix_dev_deinit(FpDevice *dev, GError **error) {
+   FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(dev);
+   FpiDeviceGoodixTlsClass *class = FPI_DEVICE_GOODIXTLS_GET_CLASS(self);
+diff --git i/libfprint/drivers/goodixtls/goodix.h w/libfprint/drivers/goodixtls/goodix.h
+index bd2e5e9..7bff98a 100644
+--- i/libfprint/drivers/goodixtls/goodix.h
++++ w/libfprint/drivers/goodixtls/goodix.h
+@@ -229,6 +229,8 @@ gboolean goodix_dev_deinit(FpDevice *dev, GError **error);
+ 
+ void goodix_reset_state(FpDevice* dev);
+ 
++gboolean goodix_command_in_flight(FpDevice* dev, guint8 cmd);
++
+ // ---- DEV SECTION END ----
+ 
+ // -----------------------------------------------------------------------------
+diff --git i/libfprint/drivers/goodixtls/goodix511.c w/libfprint/drivers/goodixtls/goodix511.c
+index faf7a91..d0fe1e3 100644
+--- i/libfprint/drivers/goodixtls/goodix511.c
++++ w/libfprint/drivers/goodixtls/goodix511.c
+@@ -142,8 +142,6 @@ static void check_reset(FpDevice *dev, gboolean success, guint16 number,
+ static void check_preset_psk_read(FpDevice *dev, gboolean success,
+                                   guint32 flags, guint8 *psk, guint16 length,
+                                   gpointer user_data, GError *error) {
+-  g_autofree gchar *psk_str = data_to_str(psk, length);
+-
+   if (error) {
+     fpi_ssm_mark_failed(user_data, error);
+     return;
+@@ -156,7 +154,6 @@ static void check_preset_psk_read(FpDevice *dev, gboolean success,
+     return;
+   }
+ 
+-  fp_dbg("Device PSK: 0x%s", psk_str);
+   fp_dbg("Device PSK flags: 0x%08x", flags);
+ 
+   if (flags != GOODIX_511_PSK_FLAGS) {
+@@ -168,14 +165,14 @@ static void check_preset_psk_read(FpDevice *dev, gboolean success,
+ 
+   if (length != sizeof(goodix_511_psk_0)) {
+     g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device PSK: 0x%s", psk_str);
++                "Invalid device PSK");
+     fpi_ssm_mark_failed(user_data, error);
+     return;
+   }
+ 
+   if (memcmp(psk, goodix_511_psk_0, sizeof(goodix_511_psk_0))) {
+     g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device PSK: 0x%s", psk_str);
++                "Invalid device PSK");
+     fpi_ssm_mark_failed(user_data, error);
+     return;
+   }
+diff --git i/libfprint/drivers/goodixtls/goodix52xd.c w/libfprint/drivers/goodixtls/goodix52xd.c
+index 9eb5d70..e101e57 100644
+--- i/libfprint/drivers/goodixtls/goodix52xd.c
++++ w/libfprint/drivers/goodixtls/goodix52xd.c
+@@ -1,8 +1,19 @@
+ // Goodix Tls driver for libfprint
++//
++// Goodix 521d (GF5298) driver: FpDevice with SIGFM matching.
++//
++// The capture/transport backend (real TLS-PSK handshake, FDT calibration and
++// image read) is kept from the original goodixtls52xd image driver
++// (infinytum/libfprint, based on goodix-fp-linux-dev). The enroll / verify /
++// identify state machines and the SIGFM-based matching shell are adapted from
++// AndyHazz/goodix53x5-libfprint, which is incompatible at the wire level (the
++// 53x5 speaks a custom GTLS, the 538d speaks real TLS-PSK) but provides the
++// FpDevice + SIGFM architecture this driver reuses.
+ 
+ // Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
+ // Copyright (C) 2021 Matthieu CHARETTE <matthieu.charette@gmail.com>
+ // Copyright (C) 2021 Michael Teuscher <michael.teuscher@pm.me>
++// Copyright (C) 2022 Natasha England-Elbro <ashenglandelbro@protonmail.com>
+ 
+ // This library is free software; you can redistribute it and/or
+ // modify it under the terms of the GNU Lesser General Public
+@@ -19,15 +30,8 @@
+ // Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ 
+ #include "fp-device.h"
+-#include "fp-image-device.h"
+-#include "fp-image.h"
+-#include "fpi-assembling.h"
+-#include "fpi-context.h"
+-#include "fpi-image-device.h"
+-#include "fpi-image.h"
++#include "fpi-device.h"
+ #include "fpi-ssm.h"
+-#include "glibconfig.h"
+-#include "gusb/gusb-device.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #define FP_COMPONENT "goodixtls52xd"
+@@ -39,29 +43,117 @@
+ #include "goodix.h"
+ #include "goodix_proto.h"
+ #include "goodix52xd.h"
++#include "goodix52xd_match.h"
+ 
+-#include <math.h>
+-
+-#define GOODIX52XD_WIDTH 64
+-#define GOODIX52XD_HEIGHT 80
+ #define GOODIX52XD_SCAN_WIDTH 64
+-#define GOODIX52XD_FRAME_SIZE (GOODIX52XD_WIDTH * GOODIX52XD_HEIGHT)
+-// For every 4 pixels there are 6 bytes and there are 8 extra start bytes and 5
+-// extra end
++// For every 4 pixels there are 6 bytes
+ #define GOODIX52XD_RAW_FRAME_SIZE                                               \
+     (GOODIX52XD_HEIGHT * GOODIX52XD_SCAN_WIDTH) / 4 * 6
+-#define GOODIX52XD_CAP_FRAMES 10 // Number of frames we capture per swipe
+ 
+-typedef unsigned short Goodix52xdPix;
++#define GOODIX52XD_SENSOR_PIXELS GOODIX52XD_FRAME_SIZE
++#define GOODIX52XD_CAP_FRAMES 10
++
++// Matching / enrollment tuning. On a 64x80 sensor each press covers a small
++// part of the finger; offline evaluation (sigfm-eval) cut genuine rejections
++// from 27% to 8% going from 8 to 16 enrollment samples.
++#define GOODIX52XD_ENROLL_SAMPLES 16
++#define GOODIX52XD_MIN_CAPTURE_KEYPOINTS 8
++// An enrollment sample scoring at least this against an earlier sample of
++// the same enrollment was pressed on (nearly) the same spot, and adds little
++// coverage: ask for another press. Offline, repeated presses scored in the
++// thousands up to ~85000, while probes from other sessions had a median of
++// ~960; 5000 would have re-asked ~15% of the samples. Only applied with a
++// calibration from earlier enrollments, uncalibrated scores are erratic.
++#define GOODIX52XD_ENROLL_DUPLICATE_SCORE 5000
++
++// Finger presence is detected from the number of SIFT keypoints SIGFM finds:
++// an empty platen yields ~0, a finger yields many. (The raw dynamic range is
++// useless here: fixed saturated/dead pixels keep it pinned high even with no
++// finger.) Provisional; tune from the "capture keypoints" debug values.
++#define GOODIX52XD_FINGER_MIN_KEYPOINTS 5
++// Delay between finger-detection polls (ms).
++#define GOODIX52XD_FINGER_POLL_MS 80
++// Print data format: (version, calibration session id, raw 12-bit frames).
++// Version 1 prints (plain "aay" of 8-bit images without fixed-pattern
++// removal) are rejected and must be re-enrolled.
++#define GOODIX52XD_PRINT_VERSION 2
++#define GOODIX52XD_PRINT_TYPE "(ytaaq)"
++#define GOODIX52XD_CALIB_FILE "goodixtls52xd-fpn.bin"
+ 
+ struct _FpiDeviceGoodixTls52XD {
+   FpiDeviceGoodixTls parent;
+ 
+   guint8* otp;
+ 
+-  GSList* frames;
++  // Latest decoded capture as an 8-bit grayscale GOODIX52XD_SENSOR_PIXELS buffer
++  guint8* captured_image;
++  // Latest capture as decoded 12-bit pixels, before any normalisation
++  Goodix52xdPix captured_raw[GOODIX52XD_FRAME_SIZE];
++  // Every clean frame from the latest stationary burst. Verification matches
++  // all of them and takes the best score; enrollment keeps the frame with the
++  // most SIGFM keypoints. The frames are heap-allocated: ten inline 64x80
++  // 16-bit frames would push the GObject instance size past G_MAXUINT16.
++  Goodix52xdPix* captured_frames[GOODIX52XD_CAP_FRAMES];
++  guint captured_frame_count;
++  guint capture_attempts;
++  // Raw (12-bit) dynamic range of the latest capture (informational)
++  guint last_raw_range;
++  // SIGFM keypoint count of the latest capture, used for finger detection
++  int last_keypoints;
++  // Enrollment: array of captured raw 12-bit frames (g_free'd)
++  GPtrArray* enroll_images;
++  // Fixed pattern from earlier enrollments for duplicate detection, or NULL
++  // if there were none yet
++  float* enroll_fpn;
+ 
+-  Goodix52xdPix empty_img[GOODIX52XD_FRAME_SIZE];
++  // Fixed-pattern calibration (GArray of Goodix52xdCalibSession), persisted
++  // at calib_path()
++  GArray* calib;
++  guint enroll_stage;
++
++  // Verification can stop the burst as soon as two clean frames already
++  // match. The remaining frames are only read for presses that need them.
++  gboolean early_verify_allowed;
++  gboolean early_match_valid;
++  int early_match_score;
++  int early_match_threshold;
++
++  // Prepared enrollment descriptors for the current verify action. Parsed and
++  // enhanced once, then reused for the one- and two-frame early checks and for
++  // the full-burst fallback.
++  Goodix52xdTemplate* verify_template;
++  int verify_template_threshold;
++
++  // Prepared gallery descriptors for identify ("any finger"), plus the
++  // borrowed print that the early probe matched.
++  GPtrArray* gallery_templates;
++  FpPrint* early_identify_match;
++
++  // Monotonic timings (microseconds) for the debug log.
++  gint64 open_started_us;
++  gint64 action_started_us;
++  gint64 capture_started_us;
++  gint64 match_started_us;
++
++  FpiSsm* task_ssm;
++
++  // TRUE while a poll_again() delayed state change is armed on task_ssm
++  // (i.e. between fpi_ssm_jump_to_state_delayed() and the timeout firing).
++  // dev_cancel() needs this to know whether it must disarm the timeout
++  // before calling fpi_ssm_mark_failed(), which asserts none is pending.
++  gboolean poll_timeout_pending;
++
++  // TRUE from dev_cancel() until the action has actually been failed.
++  gboolean cancel_pending;
++
++  // Deferred verify/identify result reporting
++  gboolean verify_wait_finger_up;
++  gboolean pending_result_report;
++  gboolean action_result_reported;
++  FpiDeviceAction pending_result_action;
++  FpiMatchResult pending_verify_result;
++  FpPrint* pending_identify_match;
++  GError* pending_result_error;
+ };
+ 
+ G_DECLARE_FINAL_TYPE(FpiDeviceGoodixTls52XD, fpi_device_goodixtls52xd, FPI,
+@@ -70,127 +162,166 @@ G_DECLARE_FINAL_TYPE(FpiDeviceGoodixTls52XD, fpi_device_goodixtls52xd, FPI,
+ G_DEFINE_TYPE(FpiDeviceGoodixTls52XD, fpi_device_goodixtls52xd,
+               FPI_TYPE_DEVICE_GOODIXTLS);
+ 
+-// ---- ACTIVE SECTION START ----
++static gboolean try_early_verify(FpDevice* dev, FpiSsm* ssm);
+ 
+-enum activate_states {
+-    ACTIVATE_READ_AND_NOP,
+-    ACTIVATE_ENABLE_CHIP,
+-    ACTIVATE_NOP,
+-    ACTIVATE_CHECK_FW_VER,
+-    ACTIVATE_CHECK_PSK,
+-    ACTIVATE_RESET,
+-    ACTIVATE_OTP,
+-    ACTIVATE_SET_MCU_IDLE,
+-    ACTIVATE_SET_MCU_CONFIG,
+-    ACTIVATE_NUM_STATES,
+-};
+-
+-static void check_none(FpDevice *dev, gpointer user_data, GError *error) {
+-  if (error) {
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  fpi_ssm_next_state(user_data);
++static double elapsed_ms(gint64 started_us)
++{
++    return (g_get_monotonic_time() - started_us) / 1000.0;
+ }
+ 
+-static void check_firmware_version(FpDevice *dev, gchar *firmware,
+-                                   gpointer user_data, GError *error) {
+-  if (error) {
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
++static gboolean fast_verify_enabled(void)
++{
++    const char* value = g_getenv("GOODIX52XD_FAST_VERIFY");
+ 
+-  fp_dbg("Device firmware: \"%s\"", firmware);
+-
+-  if (strcmp(firmware, GOODIX_52XD_FIRMWARE_VERSION)) {
+-    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device firmware: \"%s\"", firmware);
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  fpi_ssm_next_state(user_data);
++    return value == NULL || strcmp(value, "0") != 0;
+ }
+ 
+-static void check_reset(FpDevice *dev, gboolean success, guint16 number,
+-                        gpointer user_data, GError *error) {
+-  if (error) {
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
++// The calibration lives in fprintd's state directory (systemd sets
++// STATE_DIRECTORY for its StateDirectory=fprint); outside of fprintd, e.g.
++// with the examples, in the user's data directory.
++static char* calib_path(void)
++{
++    const char* state = g_getenv("STATE_DIRECTORY");
+ 
+-  if (!success) {
+-    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+-                "Failed to reset device");
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  fp_dbg("Device reset number: %d", number);
+-
+-  if (number != GOODIX_52XD_RESET_NUMBER) {
+-    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device reset number: %d", number);
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  fpi_ssm_next_state(user_data);
++    if (state && *state) {
++        g_auto(GStrv) dirs = g_strsplit(state, ":", 2);
++        return g_build_filename(dirs[0], GOODIX52XD_CALIB_FILE, NULL);
++    }
++    return g_build_filename(g_get_user_data_dir(), "libfprint",
++                            GOODIX52XD_CALIB_FILE, NULL);
+ }
+ 
+-static void check_preset_psk_read(FpDevice *dev, gboolean success,
+-                                  guint32 flags, guint8 *psk, guint16 length,
+-                                  gpointer user_data, GError *error) {
+-  g_autofree gchar *psk_str = data_to_str(psk, length);
++static gboolean print_data_is_current(GVariant* data)
++{
++    guint8 version;
+ 
+-  if (error) {
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  if (!success) {
+-    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+-                "Failed to read PSK from device");
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  fp_dbg("Device PSK: 0x%s", psk_str);
+-  fp_dbg("Device PSK flags: 0x%08x", flags);
+-
+-  if (flags != GOODIX_52XD_PSK_FLAGS) {
+-    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device PSK flags: 0x%08x", flags);
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  if (length != sizeof(goodix_52xd_psk_0)) {
+-    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device PSK: 0x%s", psk_str);
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  if (memcmp(psk, goodix_52xd_psk_0, sizeof(goodix_52xd_psk_0))) {
+-    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device PSK: 0x%s", psk_str);
+-    fpi_ssm_mark_failed(user_data, error);
+-    return;
+-  }
+-
+-  fpi_ssm_next_state(user_data);
++    if (!g_variant_is_of_type(data, G_VARIANT_TYPE(GOODIX52XD_PRINT_TYPE)))
++        return FALSE;
++    g_variant_get_child(data, 0, "y", &version);
++    return version == GOODIX52XD_PRINT_VERSION;
+ }
++
++// ---------------------------------------------------------------------------
++// Generic SSM callbacks shared by activation and capture
++// ---------------------------------------------------------------------------
++
++static void check_none(FpDevice* dev, gpointer user_data, GError* error)
++{
++    if (error) {
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++    fpi_ssm_next_state(user_data);
++}
++
++static void check_none_cmd(FpDevice* dev, guint8* data, guint16 len,
++                           gpointer ssm, GError* err)
++{
++    if (err) {
++        fpi_ssm_mark_failed(ssm, err);
++        return;
++    }
++    fpi_ssm_next_state(ssm);
++}
++
++static void check_firmware_version(FpDevice* dev, gchar* firmware,
++                                   gpointer user_data, GError* error)
++{
++    if (error) {
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    fp_dbg("Device firmware: \"%s\"", firmware);
++
++    if (strcmp(firmware, GOODIX_52XD_FIRMWARE_VERSION)) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                    "Invalid device firmware: \"%s\"", firmware);
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    fpi_ssm_next_state(user_data);
++}
++
++static void check_reset(FpDevice* dev, gboolean success, guint16 number,
++                        gpointer user_data, GError* error)
++{
++    if (error) {
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    if (!success) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                    "Failed to reset device");
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    fp_dbg("Device reset number: %d", number);
++
++    if (number != GOODIX_52XD_RESET_NUMBER) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                    "Invalid device reset number: %d", number);
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    fpi_ssm_next_state(user_data);
++}
++
++static void check_preset_psk_read(FpDevice* dev, gboolean success,
++                                  guint32 flags, guint8* psk, guint16 length,
++                                  gpointer user_data, GError* error)
++{
++    if (error) {
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    if (!success) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                    "Failed to read PSK from device");
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    fp_dbg("Device PSK flags: 0x%08x", flags);
++
++    if (flags != GOODIX_52XD_PSK_FLAGS) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                    "Invalid device PSK flags: 0x%08x", flags);
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    if (length != sizeof(goodix_52xd_psk_0)) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                    "Invalid device PSK");
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    if (memcmp(psk, goodix_52xd_psk_0, sizeof(goodix_52xd_psk_0))) {
++        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                    "Invalid device PSK");
++        fpi_ssm_mark_failed(user_data, error);
++        return;
++    }
++
++    fpi_ssm_next_state(user_data);
++}
++
+ static void check_idle(FpDevice* dev, gpointer user_data, GError* err)
+ {
+-
+     if (err) {
+         fpi_ssm_mark_failed(user_data, err);
+         return;
+     }
+     fpi_ssm_next_state(user_data);
+ }
++
+ static void check_config_upload(FpDevice* dev, gboolean success,
+                                 gpointer user_data, GError* error)
+ {
+@@ -206,46 +337,6 @@ static void check_config_upload(FpDevice* dev, gboolean success,
+         fpi_ssm_next_state(user_data);
+     }
+ }
+-static void check_powerdown_scan_freq(FpDevice* dev, gboolean success,
+-                                      gpointer user_data, GError* error)
+-{
+-    if (error) {
+-        fpi_ssm_mark_failed(user_data, error);
+-    }
+-    else if (!success) {
+-        fpi_ssm_mark_failed(user_data,
+-                            g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+-                                        "failed to set powerdown freq"));
+-    }
+-    fpi_ssm_next_state(user_data);
+-}
+-
+-enum otp_write_states {
+-    OTP_WRITE_1,
+-    OTP_WRITE_2,
+-
+-    OTP_WRITE_NUM,
+-};
+-
+-static void otp_write_run(FpiSsm* ssm, FpDevice* dev)
+-{
+-    /*FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
+-    switch (fpi_ssm_get_cur_state(ssm)) {
+-    case OTP_WRITE_1:
+-        guint8 sensor1[] = {0x0a, 0x02};
+-        goodix_send_write_sensor_register(
+-        dev, 0x022c, sensor1, check_none,
+-        ssm);
+-        break;
+-    case OTP_WRITE_2:
+-        guint8 sensor2[] = {0x0a, 0x03};
+-        goodix_send_write_sensor_register(
+-            dev, 0x022c, sensor2, check_none,
+-            ssm);
+-        fpi_ssm_next_state(ssm);
+-        break;
+-    }*/
+-}
+ 
+ static void read_otp_callback(FpDevice* dev, guint8* data, guint16 len,
+                               gpointer ssm, GError* err)
+@@ -257,120 +348,115 @@ static void read_otp_callback(FpDevice* dev, guint8* data, guint16 len,
+     if (len < 64) {
+         fpi_ssm_mark_failed(ssm, g_error_new(FP_DEVICE_ERROR,
+                                              FP_DEVICE_ERROR_DATA_INVALID,
+-                                             "OTP is invalid (len: %d)", 64));
++                                             "OTP is invalid (len: %d)", len));
+         return;
+     }
+     FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
+-    self->otp = malloc(64);
+-    memcpy(self->otp, data, len);
++    g_clear_pointer(&self->otp, g_free);
++    self->otp = g_malloc(64);
++    memcpy(self->otp, data, 64);
+     fpi_ssm_next_state(ssm);
+ }
+ 
+-static void activate_run_state(FpiSsm* ssm, FpDevice* dev)
+-{
++// ---------------------------------------------------------------------------
++// Open SSM: claim + activation + TLS handshake
++// ---------------------------------------------------------------------------
+ 
++enum open_states {
++    OPEN_READ_AND_NOP,
++    OPEN_ENABLE_CHIP,
++    OPEN_NOP,
++    OPEN_CHECK_FW_VER,
++    OPEN_CHECK_PSK,
++    OPEN_RESET,
++    OPEN_OTP,
++    OPEN_SET_MCU_IDLE,
++    OPEN_SET_MCU_CONFIG,
++    OPEN_TLS,
++    OPEN_NUM_STATES,
++};
++
++static void open_tls_complete(FpDevice* dev, gpointer ssm, GError* error)
++{
++    if (error) {
++        fpi_ssm_mark_failed(ssm, error);
++        return;
++    }
++    fpi_ssm_next_state(ssm);
++}
++
++static void open_run_state(FpiSsm* ssm, FpDevice* dev)
++{
+     switch (fpi_ssm_get_cur_state(ssm)) {
+-    case ACTIVATE_READ_AND_NOP:
+-        // Nop seems to clear the previous command buffer. But we are
+-        // unable to do so.
++    case OPEN_READ_AND_NOP:
++        // Nop seems to clear the previous command buffer.
+         goodix_start_read_loop(dev);
+         goodix_send_nop(dev, check_none, ssm);
+         break;
+ 
+-    case ACTIVATE_ENABLE_CHIP:
+-      goodix_send_enable_chip(dev, TRUE, check_none, ssm);
+-      break;
++    case OPEN_ENABLE_CHIP:
++        goodix_send_enable_chip(dev, TRUE, check_none, ssm);
++        break;
+ 
+-    case ACTIVATE_NOP:
+-      goodix_send_nop(dev, check_none, ssm);
+-      break;
++    case OPEN_NOP:
++        goodix_send_nop(dev, check_none, ssm);
++        break;
+ 
+-    case ACTIVATE_CHECK_FW_VER:
+-      goodix_send_firmware_version(dev, check_firmware_version, ssm);
+-      break;
++    case OPEN_CHECK_FW_VER:
++        goodix_send_firmware_version(dev, check_firmware_version, ssm);
++        break;
+ 
+-    case ACTIVATE_CHECK_PSK:
+-      goodix_send_preset_psk_read(dev, GOODIX_52XD_PSK_FLAGS, 32,
+-                                  check_preset_psk_read, ssm);
+-      break;
++    case OPEN_CHECK_PSK:
++        goodix_send_preset_psk_read(dev, GOODIX_52XD_PSK_FLAGS, 32,
++                                    check_preset_psk_read, ssm);
++        break;
+ 
+-    case ACTIVATE_RESET:
+-      goodix_send_reset(dev, TRUE, 20, check_reset, ssm);
+-      break;
++    case OPEN_RESET:
++        goodix_send_reset(dev, TRUE, 20, check_reset, ssm);
++        break;
+ 
+-    case ACTIVATE_OTP:
+-      goodix_send_read_otp(dev, read_otp_callback, ssm);
+-      break;
++    case OPEN_OTP:
++        goodix_send_read_otp(dev, read_otp_callback, ssm);
++        break;
+ 
+-    case ACTIVATE_SET_MCU_IDLE:
++    case OPEN_SET_MCU_IDLE:
+         goodix_send_mcu_switch_to_idle_mode(dev, 20, check_idle, ssm);
+         break;
+ 
+-    case ACTIVATE_SET_MCU_CONFIG:
++    case OPEN_SET_MCU_CONFIG:
+         goodix_send_upload_config_mcu(dev, goodix_52xd_config,
+                                       sizeof(goodix_52xd_config), NULL,
+                                       check_config_upload, ssm);
+         break;
++
++    case OPEN_TLS:
++        goodix_tls(dev, open_tls_complete, ssm);
++        break;
+     }
+ }
+ 
+-static void tls_activation_complete(FpDevice* dev, gpointer user_data,
+-                                    GError* error)
++static void open_ssm_done(FpiSsm* ssm, FpDevice* dev, GError* error)
+ {
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    self->task_ssm = NULL;
++    fp_dbg("open: %.1f ms%s", elapsed_ms(self->open_started_us),
++           error ? " (failed)" : "");
+     if (error) {
+-        fp_err("failed to complete tls activation: %s", error->message);
+-        return;
++        // A failed open doesn't get a dev_close().
++        g_autoptr(GError) deinit_error = NULL;
++
++        g_clear_pointer(&self->otp, g_free);
++        g_clear_pointer(&self->calib, g_array_unref);
++        if (!goodix_dev_deinit(dev, &deinit_error))
++            fp_dbg("cleanup after failed open: %s", deinit_error->message);
+     }
+-    FpImageDevice* image_dev = FP_IMAGE_DEVICE(dev);
+-
+-    fpi_image_device_activate_complete(image_dev, error);
++    fpi_device_open_complete(dev, error);
+ }
+ 
+-static void activate_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
+-{
+-    G_DEBUG_HERE();
+-    if (!error)
+-        goodix_tls(dev, tls_activation_complete, NULL);
+-    else {
+-        fp_err("failed during activation: %s (code: %d)", error->message,
+-               error->code);
+-        fpi_image_device_activate_complete(FP_IMAGE_DEVICE(dev), error);
+-    }
+-}
+-
+-// ---- ACTIVE SECTION END ----
+-
+-// -----------------------------------------------------------------------------
+-
+-// ---- SCAN SECTION START ----
+-
+-enum SCAN_STAGES {
+-    SCAN_STAGE_SWITCH_TO_FDT_DOWN,
+-    SCAN_STAGE_SWITCH_TO_FDT_MODE,
+-    SCAN_STAGE_GET_IMG,
+-
+-    SCAN_STAGE_NUM,
+-};
+-
+-static void check_none_cmd(FpDevice* dev, guint8* data, guint16 len,
+-                           gpointer ssm, GError* err)
+-{
+-    if (err) {
+-        fpi_ssm_mark_failed(ssm, err);
+-        return;
+-    }
+-    fpi_ssm_next_state(ssm);
+-}
+-
+-static unsigned char get_pix(struct fpi_frame_asmbl_ctx* ctx,
+-                             struct fpi_frame* frame, unsigned int x,
+-                             unsigned int y)
+-{
+-    return frame->data[x + y * GOODIX52XD_WIDTH];
+-}
+-
+-// Bitdepth is 12, but we have to fit it in a byte
+-static unsigned char squash(int v) { return v / 16; }
++// ---------------------------------------------------------------------------
++// Image decoding (12-bit raw -> 8-bit grayscale)
++// ---------------------------------------------------------------------------
+ 
+ static void decode_frame(Goodix52xdPix frame[GOODIX52XD_FRAME_SIZE],
+                          const guint8* raw_frame)
+@@ -392,400 +478,1133 @@ static void decode_frame(Goodix52xdPix frame[GOODIX52XD_FRAME_SIZE],
+         }
+     }
+ }
+-static int goodix_cmp_short(const void* a, const void* b)
+-{
+-    return (int) (*(short*) a - *(short*) b);
+-}
+ 
+-static void rotate_frame(Goodix52xdPix frame[GOODIX52XD_FRAME_SIZE])
+-{
+-    Goodix52xdPix buff[GOODIX52XD_FRAME_SIZE];
++// ---------------------------------------------------------------------------
++// Capture sub-SSM: wait for finger (FDT down), then read a stationary burst.
++//
++// The 521d needs the FDT-down calibration sequence before each image. The
++// original driver assembled the frames into a tall image for BZ3; SIGFM works
++// on the raw 64x80 frames instead, so keep all ten and let the matcher score
++// them. This gives the verifier ten chances at a good ridge patch without
++// asking the user to swipe.
++// ---------------------------------------------------------------------------
+ 
+-    for (int y = 0; y != GOODIX52XD_HEIGHT; ++y) {
+-        for (int x = 0; x != GOODIX52XD_WIDTH; ++x) {
+-            buff[x * GOODIX52XD_WIDTH + y] = frame[x + y * GOODIX52XD_WIDTH];
+-        }
+-    }
+-    memcpy(frame, buff, GOODIX52XD_FRAME_SIZE);
+-}
+-static void squash_frame(Goodix52xdPix* frame, guint8* squashed)
+-{
+-    for (int i = 0; i != GOODIX52XD_FRAME_SIZE; ++i) {
+-        squashed[i] = squash(frame[i]);
+-    }
+-}
+-/**
+- * @brief Squashes the 12 bit pixels of a raw frame into the 4 bit pixels used
+- * by libfprint.
+- * @details Borrowed from the elan driver. We reduce frames to
+- * within the max and min.
+- *
+- * @param frame
+- * @param squashed
+- */
+-static void squash_frame_linear(Goodix52xdPix* frame, guint8* squashed)
+-{
+-    Goodix52xdPix min = 0xffff;
+-    Goodix52xdPix max = 0;
++// FDT-down calibration sequence, patched per-OTP in capture_fdt_down_arm().
++static guint8 fdt_switch_state_down_52xd[] = {
++    0x9c, 0x01, 0x27, 0x01, 0x21, 0x01, 0x21, 0x01, 0x23, 0x01, 0x8d, 0x8d,
++    0x86, 0x86, 0x97, 0x97, 0x8f, 0x8f, 0x9b, 0x9b, 0x92, 0x92, 0x96, 0x96,
++    0x8c, 0x8c, 0x00, 0x00, 0x05, 0x03, 0xa7, 0x00, 0xa1, 0x00, 0xa7, 0x00,
++    0xa3, 0x00, 0x00,
++};
+ 
+-    for (int i = 0; i != GOODIX52XD_FRAME_SIZE; ++i) {
+-        const Goodix52xdPix pix = frame[i];
+-        if (pix < min) {
+-            min = pix;
+-        }
+-        if (pix > max) {
+-            max = pix;
+-        }
+-    }
++static const guint8 fdt_switch_state_mode_52xd[] = {
++    0x0d, 0x01, 0x27, 0x01, 0x21, 0x01, 0x27, 0x01, 0x23, 0x01, 0x8d, 0x8d,
++    0x86, 0x86, 0x97, 0x97, 0x8f, 0x8f, 0x9b, 0x9b, 0x92, 0x92, 0x96, 0x96,
++    0x8c, 0x8c, 0x01,
++};
+ 
+-    for (int i = 0; i != GOODIX52XD_FRAME_SIZE; ++i) {
+-        const Goodix52xdPix pix = frame[i];
+-        if (pix - min == 0 || max - min == 0) {
+-            squashed[i] = 0;
+-        }
+-        else {
+-            squashed[i] = (pix - min) * 0xff / (max - min);
+-        }
+-    }
+-}
++enum capture_states {
++    CAPTURE_FDT_DOWN,
++    CAPTURE_FDT_MODE,
++    CAPTURE_WRITE_REG,
++    CAPTURE_GET_IMG,
++    CAPTURE_NUM_STATES,
++};
+ 
+-/**
+- * @brief Subtracts the background from the frame
+- *
+- * @param frame
+- * @param background
+- */
+-static gboolean postprocess_frame(Goodix52xdPix frame[GOODIX52XD_FRAME_SIZE],
+-                                  Goodix52xdPix background[GOODIX52XD_FRAME_SIZE])
+-{
+-    int sum = 0;
+-    for (int i = 0; i != GOODIX52XD_FRAME_SIZE; ++i) {
+-        Goodix52xdPix* og_px = frame + i;
+-        Goodix52xdPix bg_px =  background[i];
+-            if (bg_px > *og_px) {
+-                *og_px = 0;
+-            }
+-            else {
+-                *og_px -= bg_px;
+-            }
+-            *og_px = MAX(bg_px - *og_px, 0);
+-            *og_px = MAX(*og_px - bg_px, 0);
+-            sum += *og_px;
+-            
+-    }
+-    if (sum == 0) {
+-        fp_warn("frame darker than background, finger on scanner during "
+-                "calibration?");
+-    }
+-    return sum != 0;
+-}
++static void capture_fdt_down_arm(FpDevice* dev, FpiSsm* ssm);
+ 
+-typedef struct _frame_processing_info {
+-    FpiDeviceGoodixTls52XD* dev;
+-    GSList** frames;
++static void finish_cancel(FpDevice* dev);
+ 
+-} frame_processing_info;
+-
+-static void process_frame(Goodix52xdPix* raw_frame, frame_processing_info* info)
+-{
+-    struct fpi_frame* frame =
+-        g_malloc(GOODIX52XD_FRAME_SIZE + sizeof(struct fpi_frame));
+-    //postprocess_frame(raw_frame, info->dev->empty_img);
+-    squash_frame_linear(raw_frame, frame->data);
+-
+-    *(info->frames) = g_slist_append(*(info->frames), frame);
+-}
+-
+-static void save_frame(FpiDeviceGoodixTls52XD* self, guint8* raw)
+-{
+-    Goodix52xdPix* frame = malloc(GOODIX52XD_FRAME_SIZE * sizeof(Goodix52xdPix));
+-    decode_frame(frame, raw);
+-    self->frames = g_slist_append(self->frames, frame);
+-}
+-
+-static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
++static void on_capture_image(FpDevice* dev, guint8* data, guint16 len,
+                              gpointer ssm, GError* err)
+ {
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    if (self->cancel_pending) {
++        g_clear_error(&err);
++        finish_cancel(dev);
++        return;
++    }
+     if (err) {
+         fpi_ssm_mark_failed(ssm, err);
+         return;
+     }
+-
+-
+-    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
+-    save_frame(self, data);
+-    if (g_slist_length(self->frames) <= GOODIX52XD_CAP_FRAMES) {
+-        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
+-    }
+-    else {
+-        GSList* raw_frames = g_slist_nth(self->frames, 1);
+-
+-        FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
+-        struct fpi_frame_asmbl_ctx assembly_ctx;
+-        assembly_ctx.frame_width = GOODIX52XD_WIDTH;
+-        assembly_ctx.frame_height = GOODIX52XD_HEIGHT;
+-        assembly_ctx.image_width = GOODIX52XD_WIDTH*3;
+-        assembly_ctx.get_pixel = get_pix;
+-
+-        GSList* frames = NULL;
+-        frame_processing_info pinfo = {.dev = self, .frames = &frames};
+-
+-        g_slist_foreach(raw_frames, (GFunc) process_frame, &pinfo);
+-        frames = g_slist_reverse(frames);
+-
+-        fpi_do_movement_estimation(&assembly_ctx, frames);
+-        FpImage* img = fpi_assemble_frames(&assembly_ctx, frames);
+-
+-        g_slist_free_full(frames, g_free);
+-        g_slist_free_full(self->frames, g_free);
+-        self->frames = g_slist_alloc();
+-
+-        fpi_image_device_image_captured(img_dev, img);
+-
+-
+-        fpi_image_device_report_finger_status(img_dev, FALSE);
+-
+-        fpi_ssm_next_state(ssm);
+-    }
+-}
+-
+-enum scan_empty_img_state {
+-    SCAN_EMPTY_NAV0,
+-    SCAN_EMPTY_GET_IMG,
+-
+-    SCAN_EMPTY_NUM,
+-};
+-
+-static void on_scan_empty_img(FpDevice* dev, guint8* data, guint16 length,
+-                              gpointer ssm, GError* error)
+-{
+-    if (error) {
+-        fpi_ssm_mark_failed(ssm, error);
++    if (len < GOODIX52XD_RAW_FRAME_SIZE) {
++        fpi_ssm_mark_failed(ssm, g_error_new(FP_DEVICE_ERROR,
++                                             FP_DEVICE_ERROR_DATA_INVALID,
++                                             "short image frame (len %d)", len));
+         return;
+     }
++    if (self->capture_attempts >= GOODIX52XD_CAP_FRAMES) {
++        fpi_ssm_mark_completed(ssm);
++        return;
++    }
++
++    // Decode into a scratch frame first: saturated or empty frames must not
++    // enter the template/matcher. Offline, the same filter removed the
++    // saturated captures that otherwise produced unstable keypoints.
++    Goodix52xdPix scratch[GOODIX52XD_FRAME_SIZE];
++    decode_frame(scratch, data);
++
++    guint64 sum = 0;
++    guint saturated = 0;
++    Goodix52xdPix rmin = 0xffff, rmax = 0;
++    for (int i = 0; i != GOODIX52XD_FRAME_SIZE; ++i) {
++        sum += scratch[i];
++        if (scratch[i] > 4000)
++            saturated++;
++        if (scratch[i] < rmin)
++            rmin = scratch[i];
++        if (scratch[i] > rmax)
++            rmax = scratch[i];
++    }
++    const guint mean = sum / GOODIX52XD_FRAME_SIZE;
++    const gboolean clean =
++        mean <= 3000 && saturated <= GOODIX52XD_FRAME_SIZE / 20;
++
++    self->capture_attempts++;
++
++    if (!clean) {
++        fp_dbg("capture[%u]: skipped (mean %u, saturated %u)",
++               self->capture_attempts - 1, mean, saturated);
++        if (self->capture_attempts < GOODIX52XD_CAP_FRAMES)
++            fpi_ssm_jump_to_state(ssm, CAPTURE_FDT_MODE);
++        else
++            fpi_ssm_mark_completed(ssm);
++        return;
++    }
++
++    const guint slot = self->captured_frame_count;
++    if (self->captured_frames[slot] == NULL)
++        self->captured_frames[slot] =
++            g_malloc(GOODIX52XD_FRAME_SIZE * sizeof(Goodix52xdPix));
++    Goodix52xdPix* frame = self->captured_frames[slot];
++    memcpy(frame, scratch, sizeof(scratch));
++
++    // Keypoint count on the FPN-free ridge enhancement. This is the same
++    // measure used to pick the enrollment frame offline.
++    guint8 img[GOODIX52XD_SENSOR_PIXELS];
++    goodix52xd_enhance_frame(frame, NULL, img);
++    SigfmImgInfo* info =
++        sigfm_extract(img, GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++    int keypoints = sigfm_keypoints_count(info);
++    sigfm_free_info(info);
++
++    if (keypoints > self->last_keypoints || self->captured_frame_count == 0) {
++        self->last_keypoints = keypoints;
++        self->last_raw_range = rmax - rmin;
++        memcpy(self->captured_raw, frame, sizeof(self->captured_raw));
++        g_clear_pointer(&self->captured_image, g_free);
++        self->captured_image = g_memdup2(img, sizeof(img));
++    }
++
++    fp_dbg("capture[%u]: keypoints %d (finger min %d), raw range %u, +%.1f ms",
++           self->captured_frame_count, keypoints,
++           GOODIX52XD_FINGER_MIN_KEYPOINTS, rmax - rmin,
++           elapsed_ms(self->capture_started_us));
++
++    self->captured_frame_count++;
++
++    if (self->early_verify_allowed && self->captured_frame_count <= 2 &&
++        try_early_verify(dev, ssm)) {
++        fpi_ssm_mark_completed(ssm);
++        return;
++    }
++
++    if (self->capture_attempts < GOODIX52XD_CAP_FRAMES)
++        fpi_ssm_jump_to_state(ssm, CAPTURE_FDT_MODE);
++    else
++        fpi_ssm_mark_completed(ssm);
++}
++
++static gboolean finger_is_present(FpiDeviceGoodixTls52XD* self)
++{
++    return self->last_keypoints >= GOODIX52XD_FINGER_MIN_KEYPOINTS;
++}
++
++// Re-jump the task SSM to target_state after a short delay.
++// Uses fpi_ssm_jump_to_state_delayed so the pending timeout is stored in
++// ssm->timeout and automatically cancelled if the SSM is freed (e.g. via
++// dev_cancel), preventing the use-after-free crash that occurred when
++// fpi_device_add_timeout was used with a raw ssm pointer and no way to cancel.
++static void poll_again(FpDevice* dev, FpiSsm* ssm, gint target_state)
++{
+     FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
+-    decode_frame(self->empty_img, data);
++
++    self->poll_timeout_pending = TRUE;
++    fpi_ssm_jump_to_state_delayed(ssm, target_state, GOODIX52XD_FINGER_POLL_MS);
++}
++
++static void capture_get_img(FpDevice* dev, FpiSsm* ssm)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    guint8 payload[] = {0x43, 0x03, self->otp[26] + 6, 0x00,
++                        self->otp[26], 0x00, self->otp[45] + 6, 0x00,
++                        self->otp[45], 0x00};
++    goodix_tls_read_image(dev, payload, sizeof(payload), on_capture_image, ssm);
++}
++
++static void on_fdt_down_second(FpDevice* dev, guint8* data, guint16 len,
++                               gpointer ssm, GError* err)
++{
++    if (err) {
++        // Treat a command timeout as "no finger yet" and re-arm so the user
++        // gets more than one timeout window to press.
++        if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) {
++            g_clear_error(&err);
++            capture_fdt_down_arm(dev, ssm);
++            return;
++        }
++        fpi_ssm_mark_failed(ssm, err);
++        return;
++    }
+     fpi_ssm_next_state(ssm);
+ }
+-static void scan_empty_run(FpiSsm* ssm, FpDevice* dev)
+-{
+ 
+-    switch (fpi_ssm_get_cur_state(ssm)) {
+-    case SCAN_EMPTY_NAV0:
+-        goodix_send_nav_0(dev, check_none_cmd, ssm);
+-        break;
+-
+-    case SCAN_EMPTY_GET_IMG: {
+-        FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
+-        FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
+-        guint8 payload[] = {0x43, 0x03, self->otp[26] + 6, 0x00, self->otp[26], 0x00, self->otp[45] + 6, 0x00, self->otp[45], 0x00};
+-        goodix_tls_read_image(dev, &payload, sizeof(payload), on_scan_empty_img, ssm);
+-        break;
+-    }
+-    }
+-}
+-
+-static void scan_empty_img(FpDevice* dev, FpiSsm* ssm)
+-{
+-    fpi_ssm_start_subsm(ssm, fpi_ssm_new(dev, scan_empty_run, SCAN_EMPTY_NUM));
+-}
+-
+-static void scan_get_img(FpDevice* dev, FpiSsm* ssm)
+-{
+-    FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
+-    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
+-    guint8 payload[] = {0x43, 0x03, self->otp[26] + 6, 0x00, self->otp[26], 0x00, self->otp[45] + 6, 0x00, self->otp[45], 0x00};
+-    goodix_tls_read_image(dev, &payload, sizeof(payload), scan_on_read_img, ssm);
+-}
+-
+-const guint8 fdt_switch_state_mode_52xd[] = {
+-    0x0d, 0x01, 0x27, 0x01, 0x21, 0x01, 0x27,
+-    0x01, 0x23, 0x01, 0x8d, 0x8d, 0x86, 0x86,
+-    0x97, 0x97, 0x8f, 0x8f, 0x9b, 0x9b, 0x92,
+-    0x92, 0x96, 0x96, 0x8c, 0x8c, 0x01
+-};
+-
+-guint8 fdt_switch_state_down_52xd[] = {
+-    0x9c, 0x01, 0x27, 0x01, 0x21, 0x01, 0x21,
+-    0x01, 0x23, 0x01, 0x8d, 0x8d, 0x86, 0x86,
+-    0x97, 0x97, 0x8f, 0x8f, 0x9b, 0x9b, 0x92,
+-    0x92, 0x96, 0x96, 0x8c, 0x8c, 0x00, 0x00,
+-    0x05, 0x03, 0xa7, 0x00, 0xa1, 0x00, 0xa7,
+-    0x00, 0xa3, 0x00, 0x00
+-};
+-
+-static void scan_run_state(FpiSsm* ssm, FpDevice* dev)
+-{
+-    FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
+-    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
+-
+-    switch (fpi_ssm_get_cur_state(ssm)) {
+-
+-    case SCAN_STAGE_SWITCH_TO_FDT_MODE:
+-        goodix_send_mcu_switch_to_fdt_mode(dev, (guint8*) fdt_switch_state_mode_52xd,
+-                                           sizeof(fdt_switch_state_mode_52xd), FALSE, NULL,
+-                                           check_none_cmd, ssm);
+-        break;
+-
+-    case SCAN_STAGE_SWITCH_TO_FDT_DOWN:
+-        // FDT Down Cali
+-        fdt_switch_state_down_52xd[2] = self->otp[33];
+-        fdt_switch_state_down_52xd[4] = self->otp[41];
+-        fdt_switch_state_down_52xd[6] = self->otp[42];
+-        fdt_switch_state_down_52xd[8] = self->otp[43];
+-
+-        // Image Cali
+-        fdt_switch_state_down_52xd[32] = self->otp[26];
+-        fdt_switch_state_down_52xd[36] = self->otp[45];
+-        fdt_switch_state_down_52xd[30] = fdt_switch_state_down_52xd[32] + 6;
+-        fdt_switch_state_down_52xd[34] = fdt_switch_state_down_52xd[36] + 6;
+-
+-
+-
+-        fdt_switch_state_down_52xd[26] = 0x00;
+-
+-        goodix_send_mcu_switch_to_fdt_down(dev, (guint8*) fdt_switch_state_down_52xd,
+-                                           sizeof(fdt_switch_state_down_52xd), FALSE, NULL,
+-                                           receive_fdt_down_ack, ssm);
+-        break;
+-    case SCAN_STAGE_GET_IMG:
+-        fpi_image_device_report_finger_status(img_dev, TRUE);
+-        guint16 payload = {0x05, 0x03};
+-        goodix_send_write_sensor_register(dev, 556, payload, write_sensor_complete, ssm);
+-        break;
+-    }
+-}
+-
+-static void receive_fdt_down_ack(FpDevice* dev, guint8* data, guint16 len,
+-                           gpointer ssm, GError* err)
++static void on_fdt_down_first(FpDevice* dev, guint8* data, guint16 len,
++                              gpointer ssm, GError* err)
+ {
+     if (err) {
++        if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) {
++            g_clear_error(&err);
++            capture_fdt_down_arm(dev, ssm);
++            return;
++        }
+         fpi_ssm_mark_failed(ssm, err);
+         return;
+     }
+ 
++    // The second arm asks for a reply: it blocks until the finger-down event.
+     fdt_switch_state_down_52xd[26] = 0x01;
+-    goodix_send_mcu_switch_to_fdt_down(dev, (guint8*) fdt_switch_state_down_52xd,
+-                                        sizeof(fdt_switch_state_down_52xd), TRUE, NULL,
+-                                        check_none_cmd, ssm);
++    goodix_send_mcu_switch_to_fdt_down(dev, fdt_switch_state_down_52xd,
++                                       sizeof(fdt_switch_state_down_52xd),
++                                       TRUE, NULL, on_fdt_down_second, ssm);
+ }
+ 
+-static void write_sensor_complete(FpDevice *dev, gpointer user_data, GError *error) 
++static void capture_fdt_down_arm(FpDevice* dev, FpiSsm* ssm)
+ {
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    // Patch the FDT-down calibration from the per-device OTP.
++    fdt_switch_state_down_52xd[2] = self->otp[33];
++    fdt_switch_state_down_52xd[4] = self->otp[41];
++    fdt_switch_state_down_52xd[6] = self->otp[42];
++    fdt_switch_state_down_52xd[8] = self->otp[43];
++    fdt_switch_state_down_52xd[32] = self->otp[26];
++    fdt_switch_state_down_52xd[36] = self->otp[45];
++    fdt_switch_state_down_52xd[30] = fdt_switch_state_down_52xd[32] + 6;
++    fdt_switch_state_down_52xd[34] = fdt_switch_state_down_52xd[36] + 6;
++    fdt_switch_state_down_52xd[26] = 0x00;
++
++    goodix_send_mcu_switch_to_fdt_down(dev, fdt_switch_state_down_52xd,
++                                       sizeof(fdt_switch_state_down_52xd),
++                                       FALSE, NULL, on_fdt_down_first, ssm);
++}
++
++static void capture_run_state(FpiSsm* ssm, FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    switch (fpi_ssm_get_cur_state(ssm)) {
++    case CAPTURE_FDT_DOWN:
++        self->captured_frame_count = 0;
++        self->capture_attempts = 0;
++        self->last_keypoints = 0;
++        self->last_raw_range = 0;
++        self->capture_started_us = g_get_monotonic_time();
++        capture_fdt_down_arm(dev, ssm);
++        break;
++
++    case CAPTURE_FDT_MODE:
++        goodix_send_mcu_switch_to_fdt_mode(
++            dev, (guint8*) fdt_switch_state_mode_52xd,
++            sizeof(fdt_switch_state_mode_52xd), FALSE, NULL, check_none_cmd,
++            ssm);
++        break;
++
++    case CAPTURE_WRITE_REG:
++        // Write reg 0x022c (556) <- 0x0305 before the image read.
++        goodix_send_write_sensor_register(dev, 556, 0x0305, check_none, ssm);
++        break;
++
++    case CAPTURE_GET_IMG:
++        capture_get_img(dev, ssm);
++        break;
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Enroll SSM
++//
++// The FDT "down" command does not block until a finger is present on this
++// sensor, so finger presence/absence is detected by polling captured frames
++// and looking at their raw dynamic range (finger_is_present()).
++// ---------------------------------------------------------------------------
++
++enum enroll_states {
++    ENROLL_CAPTURE,
++    ENROLL_CAPTURE_CHECK,
++    ENROLL_PROCESS,
++    ENROLL_WAIT_UP,
++    ENROLL_WAIT_UP_CHECK,
++    ENROLL_NEXT,
++    ENROLL_NUM_STATES,
++};
++
++static void enroll_run_state(FpiSsm* ssm, FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    // Any state entry means a previously armed poll_again() timeout (if any)
++    // has already fired and cleared itself; keep our bookkeeping in sync.
++    self->poll_timeout_pending = FALSE;
++
++    switch (fpi_ssm_get_cur_state(ssm)) {
++    case ENROLL_CAPTURE:
++    case ENROLL_WAIT_UP: {
++        self->early_verify_allowed = FALSE;
++        self->early_match_valid = FALSE;
++        FpiSsm* sub = fpi_ssm_new(dev, capture_run_state, CAPTURE_NUM_STATES);
++        fpi_ssm_start_subsm(ssm, sub);
++        break;
++    }
++
++    case ENROLL_CAPTURE_CHECK:
++        // Poll until a finger is actually on the sensor.
++        if (!finger_is_present(self)) {
++            g_clear_pointer(&self->captured_image, g_free);
++            poll_again(dev, ssm, ENROLL_CAPTURE);
++            return;
++        }
++        fpi_ssm_next_state(ssm);
++        break;
++
++    case ENROLL_PROCESS: {
++        SigfmImgInfo* info = sigfm_extract(self->captured_image,
++                                           GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++        int keypoints = sigfm_keypoints_count(info);
++        sigfm_free_info(info);
++        fp_dbg("enroll: capture keypoints %d (min %d)", keypoints,
++               GOODIX52XD_MIN_CAPTURE_KEYPOINTS);
++
++        if (keypoints < GOODIX52XD_MIN_CAPTURE_KEYPOINTS) {
++            g_clear_pointer(&self->captured_image, g_free);
++            fpi_device_enroll_progress(
++                dev, self->enroll_stage, NULL,
++                fpi_device_retry_new(FP_DEVICE_RETRY_CENTER_FINGER));
++            // Wait for finger up, then retry this stage.
++            fpi_ssm_next_state(ssm);
++            return;
++        }
++
++        if (self->enroll_fpn && self->enroll_images->len > 0) {
++            int dup = goodix52xd_match_raw_best_single(
++                self->captured_raw,
++                (const Goodix52xdPix* const*) self->enroll_images->pdata,
++                self->enroll_images->len, self->enroll_fpn);
++            fp_dbg("enroll: best score vs earlier samples %d (duplicate %d)",
++                   dup, GOODIX52XD_ENROLL_DUPLICATE_SCORE);
++            if (dup >= GOODIX52XD_ENROLL_DUPLICATE_SCORE) {
++                g_clear_pointer(&self->captured_image, g_free);
++                fpi_device_enroll_progress(
++                    dev, self->enroll_stage, NULL,
++                    fpi_device_retry_new_msg(
++                        FP_DEVICE_RETRY_GENERAL,
++                        "Place a different part of your finger on the sensor"));
++                fpi_ssm_next_state(ssm);
++                return;
++            }
++        }
++
++        g_ptr_array_add(self->enroll_images,
++                        g_memdup2(self->captured_raw, sizeof(self->captured_raw)));
++        g_clear_pointer(&self->captured_image, g_free);
++        self->enroll_stage++;
++
++        fp_dbg("Enrollment stage %d/%d complete", self->enroll_stage,
++               GOODIX52XD_ENROLL_SAMPLES);
++        fpi_device_enroll_progress(dev, self->enroll_stage, NULL, NULL);
++        fpi_ssm_next_state(ssm);
++        break;
++    }
++
++    case ENROLL_WAIT_UP_CHECK:
++        // Poll until the finger is lifted before the next sample.
++        if (finger_is_present(self)) {
++            g_clear_pointer(&self->captured_image, g_free);
++            poll_again(dev, ssm, ENROLL_WAIT_UP);
++            return;
++        }
++        g_clear_pointer(&self->captured_image, g_free);
++        fpi_ssm_next_state(ssm);
++        break;
++
++    case ENROLL_NEXT:
++        if (self->enroll_stage < GOODIX52XD_ENROLL_SAMPLES)
++            fpi_ssm_jump_to_state(ssm, ENROLL_CAPTURE);
++        else
++            fpi_ssm_mark_completed(ssm);
++        break;
++    }
++}
++
++static void enroll_ssm_done(FpiSsm* ssm, FpDevice* dev, GError* error)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    self->task_ssm = NULL;
++    g_clear_pointer(&self->enroll_fpn, g_free);
++
+     if (error) {
+-        fp_err("failed to scan: %s (code: %d)", error->message, error->code);
++        g_clear_pointer(&self->enroll_images, g_ptr_array_unref);
++        g_clear_pointer(&self->captured_image, g_free);
++        fpi_device_enroll_complete(dev, NULL, error);
+         return;
+     }
+-    scan_get_img(dev, user_data);
++
++    FpPrint* print = NULL;
++    fpi_device_get_enroll_data(dev, &print);
++    fpi_print_set_type(print, FPI_PRINT_RAW);
++
++    const Goodix52xdPix* const* frames =
++        (const Goodix52xdPix* const*) self->enroll_images->pdata;
++    const guint n_frames = self->enroll_images->len;
++    guint64 session;
++    // 0 is reserved: it never matches a session in goodix52xd_calib_*().
++    do
++        session = ((guint64) g_random_int() << 32) | g_random_int();
++    while (session == 0);
++
++    // This session's mean frame becomes fixed-pattern calibration for every
++    // *other* template.
++    g_autofree float* mean = g_new(float, GOODIX52XD_FRAME_SIZE);
++    goodix52xd_mean_frame(frames, n_frames, mean);
++    goodix52xd_calib_add(self->calib, session, mean);
++    g_autofree char* path = calib_path();
++    g_autoptr(GError) save_error = NULL;
++    if (!goodix52xd_calib_save(self->calib, path, &save_error))
++        fp_warn("cannot save calibration: %s", save_error->message);
++
++    GVariantBuilder builder;
++    g_variant_builder_init(&builder, G_VARIANT_TYPE("aaq"));
++    for (guint i = 0; i < n_frames; i++)
++        g_variant_builder_add(
++            &builder, "@aq",
++            g_variant_new_fixed_array(G_VARIANT_TYPE_UINT16, frames[i],
++                                      GOODIX52XD_FRAME_SIZE,
++                                      sizeof(Goodix52xdPix)));
++    GVariant* data =
++        g_variant_new("(yt@aaq)", GOODIX52XD_PRINT_VERSION, session,
++                      g_variant_builder_end(&builder));
++    g_object_set(G_OBJECT(print), "fpi-data", data, NULL);
++
++    g_clear_pointer(&self->enroll_images, g_ptr_array_unref);
++
++    fp_info("Enrollment complete with %d samples", GOODIX52XD_ENROLL_SAMPLES);
++    fpi_device_enroll_complete(dev, g_object_ref(print), NULL);
+ }
+ 
+-static void scan_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
++// ---------------------------------------------------------------------------
++// Verify / Identify SSM
++// ---------------------------------------------------------------------------
++
++static void clear_pending_result(FpiDeviceGoodixTls52XD* self)
+ {
+-    if (error) {
+-        fp_err("failed to scan: %s (code: %d)", error->message, error->code);
++    self->pending_result_report = FALSE;
++    self->pending_result_action = 0;
++    self->pending_verify_result = 0;
++    g_clear_object(&self->pending_identify_match);
++    g_clear_error(&self->pending_result_error);
++}
++
++static void queue_verify_report(FpiDeviceGoodixTls52XD* self,
++                                FpiMatchResult result, GError* error)
++{
++    clear_pending_result(self);
++    self->pending_result_report = TRUE;
++    self->pending_result_action = FPI_DEVICE_ACTION_VERIFY;
++    self->pending_verify_result = result;
++    self->pending_result_error = error;
++}
++
++static void queue_identify_report(FpiDeviceGoodixTls52XD* self, FpPrint* match,
++                                  GError* error)
++{
++    clear_pending_result(self);
++    self->pending_result_report = TRUE;
++    self->pending_result_action = FPI_DEVICE_ACTION_IDENTIFY;
++    if (match != NULL)
++        self->pending_identify_match = g_object_ref(match);
++    self->pending_result_error = error;
++}
++
++static void flush_pending_result(FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    if (!self->pending_result_report)
+         return;
++
++    self->action_result_reported = TRUE;
++
++    if (self->pending_result_action == FPI_DEVICE_ACTION_IDENTIFY) {
++        g_autoptr(FpPrint) match = g_steal_pointer(&self->pending_identify_match);
++        fpi_device_identify_report(dev, match, NULL,
++                                   g_steal_pointer(&self->pending_result_error));
+     }
+-    fp_dbg("finished scan");
++    else {
++        fpi_device_verify_report(dev, self->pending_verify_result, NULL,
++                                 g_steal_pointer(&self->pending_result_error));
++    }
++
++    self->pending_result_report = FALSE;
++    self->pending_result_action = 0;
++    self->pending_verify_result = 0;
+ }
+ 
+-static void scan_start(FpiDeviceGoodixTls52XD* dev)
++// Parse a stored print and prepare its enrollment descriptors once. Returns
++// NULL if the print is outdated or has no usable frames. On success,
++// *threshold is the acceptance score for the fixed-pattern source used.
++static Goodix52xdTemplate* prepare_template_from_data(
++    FpiDeviceGoodixTls52XD* self, GVariant* tmpl_data, int* threshold)
+ {
+-    fpi_ssm_start(fpi_ssm_new(FP_DEVICE(dev), scan_run_state, SCAN_STAGE_NUM),
+-                  scan_complete);
++    if (!print_data_is_current(tmpl_data))
++        return NULL;
++
++    guint8 version;
++    guint64 session;
++    g_autoptr(GVariant) frames_v = NULL;
++    g_variant_get(tmpl_data, "(yt@aaq)", &version, &session, &frames_v);
++    (void) version;
++
++    g_autoptr(GPtrArray) samples = g_ptr_array_new();
++    // Children are unref'd only after the descriptors have been extracted:
++    // each sample points into its child's storage.
++    g_autoptr(GPtrArray) children =
++        g_ptr_array_new_with_free_func((GDestroyNotify) g_variant_unref);
++    GVariantIter iter;
++    GVariant* child;
++    g_variant_iter_init(&iter, frames_v);
++    while ((child = g_variant_iter_next_value(&iter))) {
++        gsize len;
++        const Goodix52xdPix* frame =
++            g_variant_get_fixed_array(child, &len, sizeof(Goodix52xdPix));
++        g_ptr_array_add(children, child);
++        if (len == GOODIX52XD_FRAME_SIZE)
++            g_ptr_array_add(samples, (gpointer) frame);
++    }
++    if (samples->len == 0)
++        return NULL;
++
++    const Goodix52xdPix* const* frames =
++        (const Goodix52xdPix* const*) samples->pdata;
++    g_autofree float* fpn = g_new(float, GOODIX52XD_FRAME_SIZE);
++    if (goodix52xd_calib_fpn_excluding(self->calib, session, fpn)) {
++        *threshold = GOODIX52XD_SIGFM_BEST_MIN;
++    }
++    else {
++        // No other enrollment session to calibrate from (e.g. a single
++        // enrolled finger): fall back to this template's own mean frame.
++        // Its ridges leak into the estimate, which costs genuine matches
++        // but not false accepts. Use the lower fallback threshold because
++        // the offline worst genuine press is much closer to the impostors.
++        fp_dbg("no calibration from other sessions, using the template's own");
++        goodix52xd_mean_frame(frames, samples->len, fpn);
++        *threshold = GOODIX52XD_SIGFM_BEST_MIN_FALLBACK;
++    }
++
++    return goodix52xd_template_new(frames, samples->len, fpn);
+ }
+ 
+-// ---- SCAN SECTION END ----
++typedef struct {
++    Goodix52xdTemplate* tmpl;
++    int threshold;
++    FpPrint* print;
++} GalleryEntry;
+ 
+-// ---- DEV SECTION START ----
+-
+-static void dev_init(FpImageDevice *img_dev) {
+-  FpDevice *dev = FP_DEVICE(img_dev);
+-  GError *error = NULL;
+-
+-  if (goodix_dev_init(dev, &error)) {
+-    fpi_image_device_open_complete(img_dev, error);
+-    return;
+-  }
+-
+-  fpi_image_device_open_complete(img_dev, NULL);
+-}
+-
+-static void dev_deinit(FpImageDevice *img_dev) {
+-  FpDevice *dev = FP_DEVICE(img_dev);
+-  GError *error = NULL;
+-
+-  if (goodix_dev_deinit(dev, &error)) {
+-    fpi_image_device_close_complete(img_dev, error);
+-    return;
+-  }
+-
+-  fpi_image_device_close_complete(img_dev, NULL);
+-}
+-
+-static void dev_activate(FpImageDevice *img_dev) {
+-    FpDevice* dev = FP_DEVICE(img_dev);
+-
+-    fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
+-                  activate_complete);
+-}
+-
+-
+-
+-static void dev_change_state(FpImageDevice* img_dev, FpiImageDeviceState state)
++static void gallery_entry_free(GalleryEntry* entry)
+ {
+-    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
+-    G_DEBUG_HERE();
++    if (!entry)
++        return;
++    goodix52xd_template_free(entry->tmpl);
++    g_free(entry);
++}
+ 
+-    if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON) {
+-        scan_start(self);
++// Prepare the verify print once for this action. The early one/two-frame
++// checks and the full-burst fallback all reuse the same descriptors.
++static gboolean prepare_verify_template(FpiDeviceGoodixTls52XD* self,
++                                        int* threshold)
++{
++    if (self->verify_template != NULL) {
++        *threshold = self->verify_template_threshold;
++        return TRUE;
++    }
++
++    FpPrint* print = NULL;
++    GVariant* data = NULL;
++    fpi_device_get_verify_data(FP_DEVICE(self), &print);
++    g_object_get(G_OBJECT(print), "fpi-data", &data, NULL);
++    if (data == NULL)
++        return FALSE;
++
++    gint64 started_us = g_get_monotonic_time();
++    int t = GOODIX52XD_SIGFM_BEST_MIN_FALLBACK;
++    Goodix52xdTemplate* tmpl = prepare_template_from_data(self, data, &t);
++    g_variant_unref(data);
++    if (tmpl == NULL)
++        return FALSE;
++
++    fp_dbg("verify: prepared template in %.1f ms", elapsed_ms(started_us));
++    self->verify_template = tmpl;
++    self->verify_template_threshold = t;
++    *threshold = t;
++    return TRUE;
++}
++
++// Prepare every gallery template once for an identify action. The early
++// probe and the full-burst fallback both reuse these descriptors.
++static gboolean prepare_identify_templates(FpiDeviceGoodixTls52XD* self)
++{
++    if (self->gallery_templates != NULL)
++        return self->gallery_templates->len > 0;
++
++    GPtrArray* gallery = NULL;
++    fpi_device_get_identify_data(FP_DEVICE(self), &gallery);
++    if (gallery == NULL)
++        return FALSE;
++
++    gint64 started_us = g_get_monotonic_time();
++    self->gallery_templates =
++        g_ptr_array_new_with_free_func((GDestroyNotify) gallery_entry_free);
++
++    for (guint i = 0; i < gallery->len; i++) {
++        FpPrint* print = g_ptr_array_index(gallery, i);
++        GVariant* data = NULL;
++        g_object_get(G_OBJECT(print), "fpi-data", &data, NULL);
++        if (data == NULL)
++            continue;
++
++        int threshold = GOODIX52XD_SIGFM_BEST_MIN_FALLBACK;
++        Goodix52xdTemplate* tmpl = prepare_template_from_data(self, data, &threshold);
++        g_variant_unref(data);
++        if (tmpl == NULL) {
++            fp_warn("identify: gallery[%u] has an outdated print format", i);
++            continue;
++        }
++
++        GalleryEntry* entry = g_new0(GalleryEntry, 1);
++        entry->tmpl = tmpl;
++        entry->threshold = threshold;
++        entry->print = print;
++        g_ptr_array_add(self->gallery_templates, entry);
++    }
++
++    fp_dbg("identify: prepared %u gallery templates in %.1f ms",
++           self->gallery_templates->len, elapsed_ms(started_us));
++
++    if (self->gallery_templates->len == 0) {
++        g_clear_pointer(&self->gallery_templates, g_ptr_array_unref);
++        return FALSE;
++    }
++    return TRUE;
++}
++
++// Once one or two clean frames are in, try a full match. If they already
++// pass, stop the burst instead of spending time on more reads and descriptor
++// extractions. If they do not, keep capturing up to ten frames and let the
++// caller use the prepared templates for the full-burst match.
++static gboolean try_early_verify(FpDevice* dev, FpiSsm* ssm)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    (void) ssm;
++
++    if (!fast_verify_enabled())
++        return FALSE;
++    if (self->last_keypoints < GOODIX52XD_MIN_CAPTURE_KEYPOINTS)
++        return FALSE;
++
++    FpiDeviceAction action = fpi_device_get_current_action(dev);
++    const Goodix52xdPix* const* probes =
++        (const Goodix52xdPix* const*) self->captured_frames;
++
++    if (action == FPI_DEVICE_ACTION_VERIFY) {
++        int threshold;
++        if (!prepare_verify_template(self, &threshold))
++            return FALSE;
++
++        int score = goodix52xd_match_template_burst(
++            probes, self->captured_frame_count, self->verify_template);
++
++        fp_dbg("verify: early match %d (min %d) after %u frames, %.1f ms",
++               score, threshold, self->captured_frame_count,
++               elapsed_ms(self->capture_started_us));
++
++        if (score < threshold)
++            return FALSE;
++
++        self->early_match_valid = TRUE;
++        self->early_match_score = score;
++        self->early_match_threshold = threshold;
++        return TRUE;
++    }
++
++    if (action == FPI_DEVICE_ACTION_IDENTIFY) {
++        if (!prepare_identify_templates(self))
++            return FALSE;
++
++        int best_score = 0;
++        int best_threshold = 0;
++        GalleryEntry* best = NULL;
++        for (guint i = 0; i < self->gallery_templates->len; i++) {
++            GalleryEntry* entry =
++                g_ptr_array_index(self->gallery_templates, i);
++            int score = goodix52xd_match_template_burst(
++                probes, self->captured_frame_count, entry->tmpl);
++            fp_dbg("identify: early gallery[%u] score %d (min %d) after %u frames",
++                   i, score, entry->threshold,
++                   self->captured_frame_count);
++            if (score >= entry->threshold && score > best_score) {
++                best_score = score;
++                best_threshold = entry->threshold;
++                best = entry;
++            }
++        }
++
++        if (best == NULL)
++            return FALSE;
++
++        self->early_match_valid = TRUE;
++        self->early_match_score = best_score;
++        self->early_match_threshold = best_threshold;
++        g_set_object(&self->early_identify_match, best->print);
++        fp_dbg("identify: early match %d (min %d) after %u frames, %.1f ms",
++               best_score, best_threshold,
++               self->captured_frame_count,
++               elapsed_ms(self->capture_started_us));
++        return TRUE;
++    }
++
++    return FALSE;
++}
++
++enum verify_states {
++    VERIFY_CAPTURE,
++    VERIFY_CAPTURE_CHECK,
++    VERIFY_MATCH,
++    VERIFY_WAIT_UP,
++    VERIFY_WAIT_UP_CHECK,
++    VERIFY_NUM_STATES,
++};
++
++static void verify_run_state(FpiSsm* ssm, FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    // Any state entry means a previously armed poll_again() timeout (if any)
++    // has already fired and cleared itself; keep our bookkeeping in sync.
++    self->poll_timeout_pending = FALSE;
++
++    switch (fpi_ssm_get_cur_state(ssm)) {
++    case VERIFY_CAPTURE: {
++        self->early_verify_allowed = TRUE;
++        self->early_match_valid = FALSE;
++        FpiSsm* sub = fpi_ssm_new(dev, capture_run_state, CAPTURE_NUM_STATES);
++        fpi_ssm_start_subsm(ssm, sub);
++        break;
++    }
++
++    case VERIFY_CAPTURE_CHECK:
++        if (!finger_is_present(self)) {
++            g_clear_pointer(&self->captured_image, g_free);
++            poll_again(dev, ssm, VERIFY_CAPTURE);
++            return;
++        }
++        fp_dbg("verify: capture %.1f ms, %u clean frames from %u attempts",
++               elapsed_ms(self->capture_started_us), self->captured_frame_count,
++               self->capture_attempts);
++        fpi_ssm_next_state(ssm);
++        break;
++
++    case VERIFY_MATCH: {
++        FpiDeviceAction action = fpi_device_get_current_action(dev);
++        self->match_started_us = g_get_monotonic_time();
++        SigfmImgInfo* probe = sigfm_extract(self->captured_image,
++                                            GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++        int keypoints = sigfm_keypoints_count(probe);
++        fp_dbg("verify: capture keypoints %d (min %d)", keypoints,
++               GOODIX52XD_MIN_CAPTURE_KEYPOINTS);
++
++        if (keypoints < GOODIX52XD_MIN_CAPTURE_KEYPOINTS) {
++            if (action == FPI_DEVICE_ACTION_IDENTIFY)
++                queue_identify_report(
++                    self, NULL,
++                    fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
++            else
++                queue_verify_report(
++                    self, FPI_MATCH_ERROR,
++                    fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
++
++            self->verify_wait_finger_up = TRUE;
++            sigfm_free_info(probe);
++            g_clear_pointer(&self->captured_image, g_free);
++            flush_pending_result(dev);
++            fpi_ssm_next_state(ssm);
++            return;
++        }
++
++
++        if (action == FPI_DEVICE_ACTION_IDENTIFY) {
++            FpPrint* match = NULL;
++            int best_score = 0;
++            int best_threshold = 0;
++
++            if (self->early_match_valid && self->early_identify_match != NULL) {
++                match = self->early_identify_match;
++                best_score = self->early_match_score;
++                best_threshold = self->early_match_threshold;
++                fp_dbg("identify: using early result %d (min %d)",
++                       best_score, best_threshold);
++            }
++            else if (prepare_identify_templates(self)) {
++                for (guint i = 0; i < self->gallery_templates->len; i++) {
++                    GalleryEntry* entry =
++                        g_ptr_array_index(self->gallery_templates, i);
++                    int score = goodix52xd_match_template_burst(
++                        (const Goodix52xdPix* const*) self->captured_frames,
++                        self->captured_frame_count, entry->tmpl);
++                    fp_dbg("identify: gallery[%u] sigfm corroborated %d (min %d)",
++                           i, score,
++                           entry->threshold);
++                    if (score >= entry->threshold && score > best_score) {
++                        best_score = score;
++                        best_threshold = entry->threshold;
++                        match = entry->print;
++                    }
++                }
++            }
++            else {
++                fp_warn("identify: could not prepare the gallery templates");
++            }
++
++            fp_dbg("identify: corroborated sigfm %d (min %d, early %d)",
++                   best_score, best_threshold, self->early_match_valid);
++
++            if (match != NULL) {
++                queue_identify_report(self, match, NULL);
++                self->verify_wait_finger_up = FALSE;
++            }
++            else {
++                queue_identify_report(self, NULL, NULL);
++                self->verify_wait_finger_up = TRUE;
++            }
++        }
++        else {
++            int threshold = GOODIX52XD_SIGFM_BEST_MIN_FALLBACK;
++            int best_score = 0;
++
++            if (self->early_match_valid) {
++                best_score = self->early_match_score;
++                threshold = self->early_match_threshold;
++                fp_dbg("verify: using early result %d (min %d)", best_score,
++                       threshold);
++            }
++            else if (prepare_verify_template(self, &threshold)) {
++                best_score = goodix52xd_match_template_burst(
++                    (const Goodix52xdPix* const*) self->captured_frames,
++                    self->captured_frame_count, self->verify_template);
++            }
++            else {
++                fp_warn("verify: could not prepare the enrollment template");
++            }
++            fp_dbg("verify: corroborated sigfm %d (min %d, early %d)", best_score,
++                   threshold, self->early_match_valid);
++
++            if (best_score >= threshold) {
++                queue_verify_report(self, FPI_MATCH_SUCCESS, NULL);
++                self->verify_wait_finger_up = FALSE;
++            }
++            else {
++                queue_verify_report(self, FPI_MATCH_FAIL, NULL);
++                self->verify_wait_finger_up = TRUE;
++            }
++        }
++
++        fp_dbg("verify: match path %.1f ms, action total %.1f ms, %u frames",
++               elapsed_ms(self->match_started_us),
++               elapsed_ms(self->action_started_us),
++               self->captured_frame_count);
++
++        sigfm_free_info(probe);
++        g_clear_pointer(&self->captured_image, g_free);
++
++        if (self->verify_wait_finger_up)
++            flush_pending_result(dev);
++
++        fpi_ssm_next_state(ssm);
++        break;
++    }
++
++    case VERIFY_WAIT_UP:
++        // On a confirmed match we are done; otherwise wait for finger up
++        // before completing so the user can retry cleanly.
++        if (!self->verify_wait_finger_up) {
++            fpi_ssm_mark_completed(ssm);
++            break;
++        }
++        {
++            self->early_verify_allowed = FALSE;
++            self->early_match_valid = FALSE;
++            FpiSsm* sub =
++                fpi_ssm_new(dev, capture_run_state, CAPTURE_NUM_STATES);
++            fpi_ssm_start_subsm(ssm, sub);
++        }
++        break;
++
++    case VERIFY_WAIT_UP_CHECK:
++        if (finger_is_present(self)) {
++            g_clear_pointer(&self->captured_image, g_free);
++            poll_again(dev, ssm, VERIFY_WAIT_UP);
++            return;
++        }
++        g_clear_pointer(&self->captured_image, g_free);
++        fpi_ssm_mark_completed(ssm);
++        break;
+     }
+ }
+ 
+-static void goodix52xd_reset_state(FpiDeviceGoodixTls52XD* self) {}
++static void verify_ssm_done(FpiSsm* ssm, FpDevice* dev, GError* error)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    FpiDeviceAction action = fpi_device_get_current_action(dev);
+ 
+-static void dev_deactivate(FpImageDevice *img_dev) {
+-    FpDevice* dev = FP_DEVICE(img_dev);
+-    goodix_reset_state(dev);
++    self->task_ssm = NULL;
++    fp_dbg("verify: completed in %.1f ms%s (early %d)",
++           elapsed_ms(self->action_started_us), error ? " with error" : "",
++           self->early_match_valid);
++    g_clear_pointer(&self->verify_template, goodix52xd_template_free);
++    g_clear_pointer(&self->gallery_templates, g_ptr_array_unref);
++    g_clear_object(&self->early_identify_match);
++    g_clear_pointer(&self->captured_image, g_free);
++
++    if (error == NULL)
++        flush_pending_result(dev);
++    else
++        clear_pending_result(self);
++
++    self->action_result_reported = FALSE;
++    self->verify_wait_finger_up = FALSE;
++
++    if (action == FPI_DEVICE_ACTION_IDENTIFY)
++        fpi_device_identify_complete(dev, error);
++    else
++        fpi_device_verify_complete(dev, error);
++}
++
++// ---------------------------------------------------------------------------
++// FpDevice virtual methods
++// ---------------------------------------------------------------------------
++
++static void dev_open(FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
+     GError* error = NULL;
+-    goodix_shutdown_tls(dev, &error);
+-    goodix52xd_reset_state(FPI_DEVICE_GOODIXTLS52XD(img_dev));
+-    fpi_image_device_deactivate_complete(img_dev, error);
++
++    self->open_started_us = g_get_monotonic_time();
++    self->cancel_pending = FALSE;
++
++    g_autofree char* path = calib_path();
++    g_autoptr(GError) calib_error = NULL;
++    g_clear_pointer(&self->calib, g_array_unref);
++    self->calib = goodix52xd_calib_load(path, &calib_error);
++    if (self->calib == NULL) {
++        fp_warn("ignoring calibration: %s", calib_error->message);
++        self->calib =
++            g_array_new(FALSE, FALSE, sizeof(Goodix52xdCalibSession));
++    }
++    fp_dbg("calibration %s: %u sessions", path, self->calib->len);
++
++    // goodix_dev_init() claims the USB interface; it returns TRUE on success.
++    if (!goodix_dev_init(dev, &error)) {
++        fpi_device_open_complete(dev, error);
++        return;
++    }
++
++    self->task_ssm = fpi_ssm_new(dev, open_run_state, OPEN_NUM_STATES);
++    fpi_ssm_start(self->task_ssm, open_ssm_done);
+ }
+ 
+-// ---- DEV SECTION END ----
+-
+-static void fpi_device_goodixtls52xd_init(FpiDeviceGoodixTls52XD* self)
++static void dev_close(FpDevice* dev)
+ {
+-    self->frames = g_slist_alloc();
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    GError* error = NULL;
++
++    g_clear_pointer(&self->captured_image, g_free);
++    g_clear_pointer(&self->verify_template, goodix52xd_template_free);
++    g_clear_pointer(&self->gallery_templates, g_ptr_array_unref);
++    g_clear_object(&self->early_identify_match);
++    for (guint i = 0; i < GOODIX52XD_CAP_FRAMES; i++)
++        g_clear_pointer(&self->captured_frames[i], g_free);
++    self->captured_frame_count = 0;
++    self->capture_attempts = 0;
++    g_clear_pointer(&self->enroll_images, g_ptr_array_unref);
++    g_clear_pointer(&self->enroll_fpn, g_free);
++    g_clear_pointer(&self->otp, g_free);
++    g_clear_pointer(&self->calib, g_array_unref);
++    clear_pending_result(self);
++
++    goodix_reset_state(dev);
++    goodix_dev_deinit(dev, &error);
++    fpi_device_close_complete(dev, error);
+ }
+ 
++static void dev_enroll(FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    self->action_started_us = g_get_monotonic_time();
++    self->early_verify_allowed = FALSE;
++    self->early_match_valid = FALSE;
++    self->cancel_pending = FALSE;
++    self->enroll_stage = 0;
++    g_clear_pointer(&self->enroll_images, g_ptr_array_unref);
++    self->enroll_images = g_ptr_array_new_with_free_func(g_free);
++    g_clear_pointer(&self->enroll_fpn, g_free);
++    self->enroll_fpn = g_new(float, GOODIX52XD_FRAME_SIZE);
++    // Session 0 is never used, so this averages every earlier enrollment.
++    if (!goodix52xd_calib_fpn_excluding(self->calib, 0, self->enroll_fpn))
++        g_clear_pointer(&self->enroll_fpn, g_free);
++
++    self->task_ssm = fpi_ssm_new(dev, enroll_run_state, ENROLL_NUM_STATES);
++    fpi_ssm_start(self->task_ssm, enroll_ssm_done);
++}
++
++static void dev_verify(FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    self->action_started_us = g_get_monotonic_time();
++    self->early_verify_allowed = FALSE;
++    self->early_match_valid = FALSE;
++    g_clear_pointer(&self->verify_template, goodix52xd_template_free);
++    g_clear_pointer(&self->gallery_templates, g_ptr_array_unref);
++    g_clear_object(&self->early_identify_match);
++    self->verify_template_threshold = 0;
++
++    if (fpi_device_get_current_action(dev) == FPI_DEVICE_ACTION_VERIFY) {
++        FpPrint* print = NULL;
++        g_autoptr(GVariant) data = NULL;
++
++        fpi_device_get_verify_data(dev, &print);
++        g_object_get(G_OBJECT(print), "fpi-data", &data, NULL);
++        if (data == NULL || !print_data_is_current(data)) {
++            fpi_device_verify_complete(
++                dev, fpi_device_error_new_msg(
++                         FP_DEVICE_ERROR_DATA_INVALID,
++                         "Print was enrolled with an older goodixtls52xd "
++                         "version, please re-enroll"));
++            return;
++        }
++    }
++
++    clear_pending_result(self);
++    self->action_result_reported = FALSE;
++    self->verify_wait_finger_up = FALSE;
++    self->cancel_pending = FALSE;
++
++    self->task_ssm = fpi_ssm_new(dev, verify_run_state, VERIFY_NUM_STATES);
++    fpi_ssm_start(self->task_ssm, verify_ssm_done);
++}
++
++static void on_cancel_idle_done(FpDevice* dev, gpointer user_data, GError* error)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    if (error) {
++        fp_dbg("MCU didn't confirm idle mode on cancel: %s", error->message);
++        g_error_free(error);
++    }
++    self->cancel_pending = FALSE;
++    if (self->task_ssm)
++        fpi_ssm_mark_failed(self->task_ssm,
++                            g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                                        "Cancelled"));
++}
++
++static void finish_cancel(FpDevice* dev)
++{
++    goodix_reset_state(dev);
++
++    // A FDT_DOWN "wait for finger" (0x32) may still be outstanding on
++    // the MCU itself when we get here: goodix_reset_state() only clears
++    // our own ack/reply/timeout bookkeeping, it can't un-send bytes
++    // already on the wire. Left alone, the MCU eventually replies to
++    // that stale FDT_DOWN once a *new* command is already in flight, and
++    // its cmd byte (0x32) no longer matches priv->cmd -> permanent
++    // "Invalid protocol/ACK command" desync for the rest of this
++    // fprintd process's life (confirmed in the field: only a full
++    // fprintd restart recovers). Explicitly switching the MCU to idle
++    // closes out any pending FDT sequence on its side before the next
++    // verify attempt starts. The action only ends on its ack or
++    // GOODIX_TIMEOUT: the next action's first command would otherwise
++    // find this one still running.
++    goodix_send_mcu_switch_to_idle_mode(dev, 20, on_cancel_idle_done, NULL);
++}
++
++static void dev_cancel(FpDevice* dev)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    if (self->task_ssm) {
++        // A poll_again() delayed state change may still be armed on
++        // task_ssm (we're waiting out GOODIX52XD_FINGER_POLL_MS between
++        // finger-presence polls). fpi_ssm_mark_failed() asserts no timeout
++        // is pending, so disarm it first or we hit
++        // "BUG: (machine->timeout != NULL)" and leave the timeout dangling.
++        if (self->poll_timeout_pending) {
++            fpi_ssm_cancel_delayed_state_change(self->task_ssm);
++            self->poll_timeout_pending = FALSE;
++        }
++        self->cancel_pending = TRUE;
++
++        // Every image is a TLS record, numbered in sequence: dropping the one
++        // on its way would fail all the captures after it, until the device
++        // is reopened. Let on_capture_image() take it to the TLS server and
++        // carry on from there; the command's timeout guarantees it gets called.
++        if (goodix_command_in_flight(dev, GOODIX_CMD_MCU_GET_IMAGE))
++            return;
++
++        finish_cancel(dev);
++    }
++}
++
++// ---------------------------------------------------------------------------
++
++static void fpi_device_goodixtls52xd_init(FpiDeviceGoodixTls52XD* self) {}
++
+ static void fpi_device_goodixtls52xd_class_init(
+-    FpiDeviceGoodixTls52XDClass *class) {
+-  FpiDeviceGoodixTlsClass *gx_class = FPI_DEVICE_GOODIXTLS_CLASS(class);
+-  FpDeviceClass *dev_class = FP_DEVICE_CLASS(class);
+-  FpImageDeviceClass *img_dev_class = FP_IMAGE_DEVICE_CLASS(class);
++    FpiDeviceGoodixTls52XDClass* class)
++{
++    FpiDeviceGoodixTlsClass* gx_class = FPI_DEVICE_GOODIXTLS_CLASS(class);
++    FpDeviceClass* dev_class = FP_DEVICE_CLASS(class);
+ 
+-  gx_class->interface = GOODIX_52XD_INTERFACE;
+-  gx_class->ep_in = GOODIX_52XD_EP_IN;
+-  gx_class->ep_out = GOODIX_52XD_EP_OUT;
++    gx_class->interface = GOODIX_52XD_INTERFACE;
++    gx_class->ep_in = GOODIX_52XD_EP_IN;
++    gx_class->ep_out = GOODIX_52XD_EP_OUT;
+ 
+-  dev_class->id = "goodixtls52xd";
+-  dev_class->full_name = "Goodix TLS Fingerprint Sensor 52XD";
+-  dev_class->type = FP_DEVICE_TYPE_USB;
+-  dev_class->id_table = id_table;
++    dev_class->id = "goodixtls52xd";
++    dev_class->full_name = "Goodix TLS Fingerprint Sensor 52XD";
++    dev_class->type = FP_DEVICE_TYPE_USB;
++    dev_class->id_table = id_table;
++    dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++    dev_class->nr_enroll_stages = GOODIX52XD_ENROLL_SAMPLES;
++    dev_class->temp_hot_seconds = -1;
+ 
+-  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++    dev_class->open = dev_open;
++    dev_class->close = dev_close;
++    dev_class->enroll = dev_enroll;
++    dev_class->verify = dev_verify;
++    dev_class->identify = dev_verify;
++    dev_class->cancel = dev_cancel;
+ 
+-  // TODO
+-  img_dev_class->bz3_threshold = 24;
+-  img_dev_class->img_width = GOODIX52XD_WIDTH;
+-  img_dev_class->img_height = GOODIX52XD_HEIGHT;
+-
+-  img_dev_class->img_open = dev_init;
+-  img_dev_class->img_close = dev_deinit;
+-  img_dev_class->activate = dev_activate;
+-  img_dev_class->change_state = dev_change_state;
+-  img_dev_class->deactivate = dev_deactivate;
+-
+-  fpi_device_class_auto_initialize_features(dev_class);
++    dev_class->features = FP_DEVICE_FEATURE_VERIFY | FP_DEVICE_FEATURE_IDENTIFY;
+ }
+diff --git i/libfprint/drivers/goodixtls/goodix52xd_match.c w/libfprint/drivers/goodixtls/goodix52xd_match.c
+new file mode 100644
+index 0000000..3642e18
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/goodix52xd_match.c
+@@ -0,0 +1,448 @@
++// Goodix 521d image preprocessing and SIGFM template matching.
++
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License as published by the Free Software Foundation; either
++// version 2.1 of the License, or (at your option) any later version.
++
++// This library is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++// Lesser General Public License for more details.
++
++// You should have received a copy of the GNU Lesser General Public
++// License along with this library; if not, write to the Free Software
++// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++
++#include "goodix52xd_match.h"
++
++#include <errno.h>
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++// Borrowed from the elan driver: stretch the 12-bit pixels into the 8-bit
++// range based on the per-frame min/max.
++void goodix52xd_squash_frame_linear(const Goodix52xdPix* frame,
++                                    guint8* squashed)
++{
++    Goodix52xdPix min = 0xffff;
++    Goodix52xdPix max = 0;
++
++    for (int i = 0; i != GOODIX52XD_FRAME_SIZE; ++i) {
++        const Goodix52xdPix pix = frame[i];
++        if (pix < min)
++            min = pix;
++        if (pix > max)
++            max = pix;
++    }
++
++    for (int i = 0; i != GOODIX52XD_FRAME_SIZE; ++i) {
++        const Goodix52xdPix pix = frame[i];
++        if (pix - min == 0 || max - min == 0)
++            squashed[i] = 0;
++        else
++            squashed[i] = (pix - min) * 0xff / (max - min);
++    }
++}
++
++// Pixels of the outer ring that read as dead (0) on every frame.
++#define BORDER 2
++
++static int cmp_float(const void* a, const void* b)
++{
++    float x = *(const float*) a, y = *(const float*) b;
++    return (x > y) - (x < y);
++}
++
++static float median(float* v, int n)
++{
++    qsort(v, n, sizeof(float), cmp_float);
++    return v[n / 2];
++}
++
++// Separable Gaussian blur with edge clamping.
++static void gauss_blur(const float* in, float* out, double sigma)
++{
++    const int r = (int) (3 * sigma + 0.5);
++    float k[32];
++    float tmp[GOODIX52XD_FRAME_SIZE];
++    double sum = 0;
++
++    g_assert(2 * r + 1 <= (int) G_N_ELEMENTS(k));
++    for (int i = -r; i <= r; i++)
++        sum += k[i + r] = exp(-(double) i * i / (2 * sigma * sigma));
++    for (int i = 0; i <= 2 * r; i++)
++        k[i] /= sum;
++
++    for (int y = 0; y < GOODIX52XD_HEIGHT; y++)
++        for (int x = 0; x < GOODIX52XD_WIDTH; x++) {
++            float acc = 0;
++            for (int i = -r; i <= r; i++) {
++                int xx = CLAMP(x + i, 0, GOODIX52XD_WIDTH - 1);
++                acc += k[i + r] * in[y * GOODIX52XD_WIDTH + xx];
++            }
++            tmp[y * GOODIX52XD_WIDTH + x] = acc;
++        }
++    for (int y = 0; y < GOODIX52XD_HEIGHT; y++)
++        for (int x = 0; x < GOODIX52XD_WIDTH; x++) {
++            float acc = 0;
++            for (int i = -r; i <= r; i++) {
++                int yy = CLAMP(y + i, 0, GOODIX52XD_HEIGHT - 1);
++                acc += k[i + r] * tmp[yy * GOODIX52XD_WIDTH + x];
++            }
++            out[y * GOODIX52XD_WIDTH + x] = acc;
++        }
++}
++
++void goodix52xd_enhance_frame(const Goodix52xdPix* frame, const float* fpn,
++                              guint8* out)
++{
++    const int w = GOODIX52XD_WIDTH, h = GOODIX52XD_HEIGHT;
++    float f[GOODIX52XD_FRAME_SIZE];
++    float mean[GOODIX52XD_FRAME_SIZE];
++    float var[GOODIX52XD_FRAME_SIZE];
++    float line[MAX(GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT)];
++
++    for (int i = 0; i < GOODIX52XD_FRAME_SIZE; i++)
++        f[i] = frame[i] - (fpn ? fpn[i] : 0);
++
++    if (!fpn) {
++        // Row, then column offsets, over the live area only.
++        for (int y = BORDER; y < h - BORDER; y++) {
++            int n = 0;
++            for (int x = BORDER; x < w - BORDER; x++)
++                line[n++] = f[y * w + x];
++            float m = median(line, n);
++            for (int x = 0; x < w; x++)
++                f[y * w + x] -= m;
++        }
++        for (int x = BORDER; x < w - BORDER; x++) {
++            int n = 0;
++            for (int y = BORDER; y < h - BORDER; y++)
++                line[n++] = f[y * w + x];
++            float m = median(line, n);
++            for (int y = 0; y < h; y++)
++                f[y * w + x] -= m;
++        }
++    }
++
++    // Replace the dead border by the nearest live pixel so it doesn't show
++    // up as a strong edge at the same place in every frame.
++    for (int y = 0; y < h; y++)
++        for (int x = 0; x < w; x++) {
++            int yy = CLAMP(y, BORDER, h - 1 - BORDER);
++            int xx = CLAMP(x, BORDER, w - 1 - BORDER);
++            f[y * w + x] = f[yy * w + xx];
++        }
++
++    // Suppress what is left of the per-pixel noise (much more of it without
++    // the fixed pattern), keeping ridges (period ~8 px).
++    gauss_blur(f, f, fpn ? 0.8 : 1.2);
++
++    // Local normalisation: zero mean, unit contrast in a ~ridge-period
++    // neighbourhood.
++    gauss_blur(f, mean, 4.0);
++    for (int i = 0; i < GOODIX52XD_FRAME_SIZE; i++) {
++        f[i] -= mean[i];
++        var[i] = f[i] * f[i];
++    }
++    gauss_blur(var, var, 4.0);
++    for (int i = 0; i < GOODIX52XD_FRAME_SIZE; i++) {
++        float v = 128 + 48 * f[i] / (sqrtf(var[i]) + 1e-3f);
++        out[i] = CLAMP(v, 0, 255);
++    }
++}
++
++// Returns the *second*-highest per-sample SIGFM score across the template's
++// stored samples, not the single best one. Taking the max of many independent
++// pairwise comparisons (8 samples per enrolled finger, times the gallery size
++// on identify) inflates the false-accept rate well beyond what a single-pair
++// threshold calibration suggests: a lone coincidentally-high score against
++// one stored sample is enough to accept with max-pooling, and on this small
++// 64x80 sensor with few SIFT keypoints such one-off collisions are common
++// enough to cause cross-finger false accepts (e.g. left index confused for an
++// already-enrolled right index). Requiring two independent stored samples to
++// each clear the threshold keeps genuine matches (which score highly
++// consistently) intact while making a single spurious high score
++// insufficient.
++int goodix52xd_match_template(SigfmImgInfo* probe,
++                              const guint8* const* samples, guint n_samples)
++{
++    int best = 0;
++    int second_best = 0;
++
++    for (guint i = 0; i < n_samples; i++) {
++        SigfmImgInfo* tmpl_info =
++            sigfm_extract(samples[i], GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++        int score = sigfm_match_score(probe, tmpl_info);
++        sigfm_free_info(tmpl_info);
++        if (score > best) {
++            second_best = best;
++            best = score;
++        }
++        else if (score > second_best) {
++            second_best = score;
++        }
++    }
++    return second_best;
++}
++
++int goodix52xd_match_raw_template(const Goodix52xdPix* probe,
++                                  const Goodix52xdPix* const* samples,
++                                  guint n_samples, const float* fpn)
++{
++    g_autofree guint8* imgs = g_malloc(n_samples * GOODIX52XD_FRAME_SIZE);
++    g_autofree const guint8** ptrs = g_new(const guint8*, n_samples);
++    guint8 probe_img[GOODIX52XD_FRAME_SIZE];
++
++    for (guint i = 0; i < n_samples; i++) {
++        guint8* img = imgs + i * GOODIX52XD_FRAME_SIZE;
++        goodix52xd_enhance_frame(samples[i], fpn, img);
++        ptrs[i] = img;
++    }
++    goodix52xd_enhance_frame(probe, fpn, probe_img);
++
++    SigfmImgInfo* info =
++        sigfm_extract(probe_img, GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++    int score = goodix52xd_match_template(info, ptrs, n_samples);
++    sigfm_free_info(info);
++    return score;
++}
++
++struct _Goodix52xdTemplate {
++    GPtrArray* infos;
++    float* fpn;
++};
++
++Goodix52xdTemplate* goodix52xd_template_new(const Goodix52xdPix* const* samples,
++                                           guint n_samples, const float* fpn)
++{
++    Goodix52xdTemplate* tmpl = g_new0(Goodix52xdTemplate, 1);
++    tmpl->infos =
++        g_ptr_array_new_with_free_func((GDestroyNotify) sigfm_free_info);
++    if (fpn) {
++        tmpl->fpn = g_new(float, GOODIX52XD_FRAME_SIZE);
++        memcpy(tmpl->fpn, fpn, sizeof(float) * GOODIX52XD_FRAME_SIZE);
++    }
++
++    g_autofree guint8* imgs = g_malloc(n_samples * GOODIX52XD_FRAME_SIZE);
++    for (guint i = 0; i < n_samples; i++) {
++        guint8* img = imgs + i * GOODIX52XD_FRAME_SIZE;
++        goodix52xd_enhance_frame(samples[i], tmpl->fpn, img);
++        g_ptr_array_add(tmpl->infos, sigfm_extract(img, GOODIX52XD_WIDTH,
++                                                  GOODIX52XD_HEIGHT));
++    }
++    return tmpl;
++}
++
++void goodix52xd_template_free(Goodix52xdTemplate* tmpl)
++{
++    if (!tmpl)
++        return;
++    g_ptr_array_unref(tmpl->infos);
++    g_free(tmpl->fpn);
++    g_free(tmpl);
++}
++
++int goodix52xd_match_template_burst(const Goodix52xdPix* const* probes,
++                                    guint n_probes,
++                                    const Goodix52xdTemplate* tmpl)
++{
++    int best = 0;
++
++    if (!tmpl || !tmpl->infos || tmpl->infos->len == 0)
++        return 0;
++
++    for (guint p = 0; p < n_probes; p++) {
++        guint8 probe_img[GOODIX52XD_FRAME_SIZE];
++        goodix52xd_enhance_frame(probes[p], tmpl->fpn, probe_img);
++        SigfmImgInfo* probe =
++            sigfm_extract(probe_img, GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++        if (!probe)
++            continue;
++
++        int first = 0, second = 0;
++        for (guint i = 0; i < tmpl->infos->len; i++) {
++            SigfmImgInfo* t = g_ptr_array_index(tmpl->infos, i);
++            int score = t ? sigfm_match_score(probe, t) : 0;
++            if (score > first) {
++                second = first;
++                first = score;
++            }
++            else if (score > second) {
++                second = score;
++            }
++        }
++        sigfm_free_info(probe);
++        best = MAX(best, second);
++    }
++    return best;
++}
++
++int goodix52xd_match_raw_template_burst(const Goodix52xdPix* const* probes,
++                                        guint n_probes,
++                                        const Goodix52xdPix* const* samples,
++                                        guint n_samples, const float* fpn)
++{
++    Goodix52xdTemplate* tmpl =
++        goodix52xd_template_new(samples, n_samples, fpn);
++    int score = goodix52xd_match_template_burst(probes, n_probes, tmpl);
++    goodix52xd_template_free(tmpl);
++    return score;
++}
++
++int goodix52xd_match_raw_best_single(const Goodix52xdPix* probe,
++                                     const Goodix52xdPix* const* samples,
++                                     guint n_samples, const float* fpn)
++{
++    guint8 img[GOODIX52XD_FRAME_SIZE];
++    int best = 0;
++
++    goodix52xd_enhance_frame(probe, fpn, img);
++    SigfmImgInfo* info = sigfm_extract(img, GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++    for (guint i = 0; i < n_samples; i++) {
++        goodix52xd_enhance_frame(samples[i], fpn, img);
++        SigfmImgInfo* s = sigfm_extract(img, GOODIX52XD_WIDTH, GOODIX52XD_HEIGHT);
++        best = MAX(best, sigfm_match_score(info, s));
++        sigfm_free_info(s);
++    }
++    sigfm_free_info(info);
++    return best;
++}
++
++void goodix52xd_mean_frame(const Goodix52xdPix* const* frames, guint n_frames,
++                           float* mean)
++{
++    for (int k = 0; k < GOODIX52XD_FRAME_SIZE; k++) {
++        double sum = 0;
++        for (guint i = 0; i < n_frames; i++)
++            sum += frames[i][k];
++        mean[k] = n_frames ? sum / n_frames : 0;
++    }
++}
++
++// On-disk calibration: GVariant "(ua(taq))" holding a format version and,
++// per session, its id and mean frame in 1/16 pixel units (12-bit * 16 still
++// fits a guint16).
++#define CALIB_VERSION 1
++#define CALIB_TYPE "(ua(taq))"
++#define CALIB_SCALE 16
++
++GArray* goodix52xd_calib_load(const char* path, GError** error)
++{
++    GArray* calib = g_array_new(FALSE, FALSE, sizeof(Goodix52xdCalibSession));
++    g_autofree char* contents = NULL;
++    g_autoptr(GError) local_error = NULL;
++    gsize len;
++
++    if (!g_file_get_contents(path, &contents, &len, &local_error)) {
++        if (g_error_matches(local_error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
++            return calib;
++        g_propagate_error(error, g_steal_pointer(&local_error));
++        g_array_unref(calib);
++        return NULL;
++    }
++
++    g_autoptr(GBytes) bytes = g_bytes_new_take(g_steal_pointer(&contents), len);
++    g_autoptr(GVariant) v = g_variant_ref_sink(
++        g_variant_new_from_bytes(G_VARIANT_TYPE(CALIB_TYPE), bytes, FALSE));
++    guint32 version;
++    g_variant_get_child(v, 0, "u", &version);
++    if (version == GUINT32_SWAP_LE_BE(CALIB_VERSION)) {
++        GVariant* swapped = g_variant_byteswap(v);
++        g_variant_unref(v);
++        v = swapped;
++        version = CALIB_VERSION;
++    }
++    if (version != CALIB_VERSION || !g_variant_is_normal_form(v)) {
++        g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
++                    "%s: not a goodix52xd calibration file", path);
++        g_array_unref(calib);
++        return NULL;
++    }
++
++    g_autoptr(GVariant) sessions = g_variant_get_child_value(v, 1);
++    for (gsize i = 0; i < g_variant_n_children(sessions); i++) {
++        g_autoptr(GVariant) child = g_variant_get_child_value(sessions, i);
++        g_autoptr(GVariant) mean = g_variant_get_child_value(child, 1);
++        gsize n;
++        const guint16* px = g_variant_get_fixed_array(mean, &n, sizeof(guint16));
++        Goodix52xdCalibSession s;
++
++        if (n != GOODIX52XD_FRAME_SIZE)
++            continue;
++        g_variant_get_child(child, 0, "t", &s.session);
++        for (int k = 0; k < GOODIX52XD_FRAME_SIZE; k++)
++            s.mean[k] = (float) px[k] / CALIB_SCALE;
++        g_array_append_val(calib, s);
++    }
++    return calib;
++}
++
++gboolean goodix52xd_calib_save(GArray* calib, const char* path, GError** error)
++{
++    GVariantBuilder builder;
++    guint16 px[GOODIX52XD_FRAME_SIZE];
++
++    g_variant_builder_init(&builder, G_VARIANT_TYPE("a(taq)"));
++    for (guint i = 0; i < calib->len; i++) {
++        const Goodix52xdCalibSession* s =
++            &g_array_index(calib, Goodix52xdCalibSession, i);
++        for (int k = 0; k < GOODIX52XD_FRAME_SIZE; k++)
++            px[k] = CLAMP(s->mean[k] * CALIB_SCALE + 0.5f, 0, G_MAXUINT16);
++        g_variant_builder_add(
++            &builder, "(t@aq)", s->session,
++            g_variant_new_fixed_array(G_VARIANT_TYPE_UINT16, px,
++                                      GOODIX52XD_FRAME_SIZE, sizeof(guint16)));
++    }
++    g_autoptr(GVariant) v = g_variant_ref_sink(
++        g_variant_new("(u@a(taq))", CALIB_VERSION,
++                      g_variant_builder_end(&builder)));
++    g_autofree char* dir = g_path_get_dirname(path);
++
++    if (g_mkdir_with_parents(dir, 0700) != 0) {
++        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
++                    "cannot create %s: %s", dir, g_strerror(errno));
++        return FALSE;
++    }
++    return g_file_set_contents_full(path, g_variant_get_data(v),
++                                    g_variant_get_size(v),
++                                    G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
++}
++
++void goodix52xd_calib_add(GArray* calib, guint64 session, const float* mean)
++{
++    Goodix52xdCalibSession s = {.session = session};
++
++    for (guint i = 0; i < calib->len; i++)
++        if (g_array_index(calib, Goodix52xdCalibSession, i).session == session)
++            g_array_remove_index(calib, i--);
++    memcpy(s.mean, mean, sizeof(s.mean));
++    g_array_append_val(calib, s);
++    while (calib->len > GOODIX52XD_CALIB_MAX_SESSIONS)
++        g_array_remove_index(calib, 0);
++}
++
++gboolean goodix52xd_calib_fpn_excluding(GArray* calib, guint64 session,
++                                        float* fpn)
++{
++    guint n = 0;
++
++    for (guint i = 0; i < calib->len; i++) {
++        const Goodix52xdCalibSession* s =
++            &g_array_index(calib, Goodix52xdCalibSession, i);
++        if (s->session == session)
++            continue;
++        if (n++ == 0)
++            memcpy(fpn, s->mean, sizeof(s->mean));
++        else
++            for (int k = 0; k < GOODIX52XD_FRAME_SIZE; k++)
++                fpn[k] += s->mean[k];
++    }
++    if (n == 0)
++        return FALSE;
++    for (int k = 0; k < GOODIX52XD_FRAME_SIZE; k++)
++        fpn[k] /= n;
++    return TRUE;
++}
+diff --git i/libfprint/drivers/goodixtls/goodix52xd_match.h w/libfprint/drivers/goodixtls/goodix52xd_match.h
+new file mode 100644
+index 0000000..47bf107
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/goodix52xd_match.h
+@@ -0,0 +1,135 @@
++// Goodix 521d image preprocessing and SIGFM template matching.
++//
++// Kept separate from the driver state machines so the exact same pipeline can
++// be run offline over recorded frames (libfprint/sigfm/sigfm-eval.c) to
++// measure false accept / false reject rates before changing any tuning.
++
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License as published by the Free Software Foundation; either
++// version 2.1 of the License, or (at your option) any later version.
++
++// This library is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++// Lesser General Public License for more details.
++
++// You should have received a copy of the GNU Lesser General Public
++// License along with this library; if not, write to the Free Software
++// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++
++#pragma once
++
++#include <glib.h>
++
++#include "sigfm/sigfm.h"
++
++#define GOODIX52XD_WIDTH 64
++#define GOODIX52XD_HEIGHT 80
++#define GOODIX52XD_FRAME_SIZE (GOODIX52XD_WIDTH * GOODIX52XD_HEIGHT)
++
++// Minimum SIGFM match score (as returned by goodix52xd_match_raw_template())
++// to accept a verify/identify. Calibrated offline on 521d captures with
++// 16-sample templates and ten-frame burst matching:
++//
++// - With a fixed pattern from another enrolled finger, the worst genuine
++//   press scored 53 and the worst impostor 2. 24 keeps a 12x margin over the
++//   worst impostor and accepts every genuine press.
++// - With only the template's own mean as a fallback, the worst genuine press
++//   scored 10 and the worst impostor 1. Ten accepts that genuine press with a
++//   10x margin over the worst impostor.
++//
++// The driver selects the threshold after choosing the fixed-pattern source.
++#define GOODIX52XD_SIGFM_BEST_MIN 24
++#define GOODIX52XD_SIGFM_BEST_MIN_FALLBACK 10
++
++// Enrollment sessions kept in the fixed-pattern calibration (oldest dropped).
++#define GOODIX52XD_CALIB_MAX_SESSIONS 16
++
++// Raw 12-bit sensor pixel, as decoded from the image read reply.
++typedef guint16 Goodix52xdPix;
++
++// Stretch the 12-bit pixels into the 8-bit range based on the per-frame
++// min/max.
++void goodix52xd_squash_frame_linear(const Goodix52xdPix* frame,
++                                    guint8* squashed);
++
++// Ridge-enhancing preprocessing. The 521d frames are dominated by a fixed
++// per-pixel/per-row pattern that is identical for every finger; left in, it
++// gives SIFT keypoints at the same positions for any finger. With fpn (the
++// sensor's fixed pattern, GOODIX52XD_FRAME_SIZE floats) it is subtracted
++// exactly; with fpn == NULL it is approximated per frame by removing row and
++// column offsets and smoothing. The result is then locally normalised so the
++// ridges have uniform contrast, and the dead 1-pixel border is replaced by
++// its neighbours.
++void goodix52xd_enhance_frame(const Goodix52xdPix* frame, const float* fpn,
++                              guint8* out);
++
++// Score a probe against the stored 8-bit samples of one enrolled template.
++int goodix52xd_match_template(SigfmImgInfo* probe,
++                              const guint8* const* samples, guint n_samples);
++
++// Score a raw probe frame against the raw frames of one enrolled template,
++// enhancing all of them with the same fixed pattern first.
++int goodix52xd_match_raw_template(const Goodix52xdPix* probe,
++                                  const Goodix52xdPix* const* samples,
++                                  guint n_samples, const float* fpn);
++
++// Prepared enrollment template. Use this when several probe frames or several
++// early-exit checks need to be scored against the same enrollment session:
++// the expensive template enhancement and descriptor extraction happen once.
++typedef struct _Goodix52xdTemplate Goodix52xdTemplate;
++
++Goodix52xdTemplate* goodix52xd_template_new(const Goodix52xdPix* const* samples,
++                                           guint n_samples, const float* fpn);
++void goodix52xd_template_free(Goodix52xdTemplate* tmpl);
++
++// Highest SIGFM score of `probe` against any single one of `samples` (all
++// raw, enhanced with fpn, which may be NULL). Used at enrollment to spot a
++// press on the same spot as an earlier one.
++int goodix52xd_match_raw_best_single(const Goodix52xdPix* probe,
++                                     const Goodix52xdPix* const* samples,
++                                     guint n_samples, const float* fpn);
++
++// Score a stationary burst against a prepared template. Returns the best
++// second-best score over all probe frames.
++int goodix52xd_match_template_burst(const Goodix52xdPix* const* probes,
++                                    guint n_probes,
++                                    const Goodix52xdTemplate* tmpl);
++
++// Score a stationary burst against one template, preparing the template
++// descriptors once. Convenience wrapper for offline callers; the driver uses
++// the prepared API for verify retries.
++int goodix52xd_match_raw_template_burst(const Goodix52xdPix* const* probes,
++                                        guint n_probes,
++                                        const Goodix52xdPix* const* samples,
++                                        guint n_samples, const float* fpn);
++
++void goodix52xd_mean_frame(const Goodix52xdPix* const* frames, guint n_frames,
++                           float* mean);
++
++// Fixed-pattern calibration.
++//
++// The sensor's fixed pattern can't be measured on a bare sensor (every pixel
++// saturates) and can't be estimated from one finger's frames alone (the mean
++// of a few presses of the same finger still holds its ridges, and subtracting
++// them wrecks genuine matches). So it is learned from the mean frame of each
++// enrollment session: when scoring against a template, only the *other*
++// sessions are used, which on 521d data correlates at ~0.95 with the true
++// pattern after a single other finger.
++typedef struct {
++  guint64 session;
++  float mean[GOODIX52XD_FRAME_SIZE];
++} Goodix52xdCalibSession;
++
++// Returns a GArray of Goodix52xdCalibSession; empty if path doesn't exist.
++GArray* goodix52xd_calib_load(const char* path, GError** error);
++gboolean goodix52xd_calib_save(GArray* calib, const char* path,
++                               GError** error);
++// Add (or replace) the mean frame of an enrollment session, dropping the
++// oldest ones past GOODIX52XD_CALIB_MAX_SESSIONS.
++void goodix52xd_calib_add(GArray* calib, guint64 session, const float* mean);
++// Mean of every session but `session`. FALSE (fpn untouched) if there is
++// none.
++gboolean goodix52xd_calib_fpn_excluding(GArray* calib, guint64 session,
++                                        float* fpn);
+diff --git i/libfprint/drivers/goodixtls/goodix53xd.c w/libfprint/drivers/goodixtls/goodix53xd.c
+index 42f52b1..d4ff55f 100644
+--- i/libfprint/drivers/goodixtls/goodix53xd.c
++++ w/libfprint/drivers/goodixtls/goodix53xd.c
+@@ -142,8 +142,6 @@ static void check_reset(FpDevice *dev, gboolean success, guint16 number,
+ static void check_preset_psk_read(FpDevice *dev, gboolean success,
+                                   guint32 flags, guint8 *psk, guint16 length,
+                                   gpointer user_data, GError *error) {
+-  g_autofree gchar *psk_str = data_to_str(psk, length);
+-
+   if (error) {
+     fpi_ssm_mark_failed(user_data, error);
+     return;
+@@ -156,7 +154,6 @@ static void check_preset_psk_read(FpDevice *dev, gboolean success,
+     return;
+   }
+ 
+-  fp_dbg("Device PSK: 0x%s", psk_str);
+   fp_dbg("Device PSK flags: 0x%08x", flags);
+ 
+   if (flags != GOODIX_53XD_PSK_FLAGS) {
+@@ -168,14 +165,14 @@ static void check_preset_psk_read(FpDevice *dev, gboolean success,
+ 
+   if (length != sizeof(goodix_53xd_psk_0)) {
+     g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device PSK: 0x%s", psk_str);
++                "Invalid device PSK");
+     fpi_ssm_mark_failed(user_data, error);
+     return;
+   }
+ 
+   if (memcmp(psk, goodix_53xd_psk_0, sizeof(goodix_53xd_psk_0))) {
+     g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                "Invalid device PSK: 0x%s", psk_str);
++                "Invalid device PSK");
+     fpi_ssm_mark_failed(user_data, error);
+     return;
+   }
+diff --git i/libfprint/drivers/goodixtls/goodixtls.c w/libfprint/drivers/goodixtls/goodixtls.c
+index c348b97..b4b6fcf 100644
+--- i/libfprint/drivers/goodixtls/goodixtls.c
++++ w/libfprint/drivers/goodixtls/goodixtls.c
+@@ -38,15 +38,11 @@
+ #include "goodix.h"
+ #include "goodixtls.h"
+ 
+-static GError* err_from_ssl()
++static GError* err_from_ssl(void)
+ {
+-    GError* err = malloc(sizeof(GError));
+-    unsigned long code = ERR_get_error();
+-    err->code = code;
+-    const char* msg = ERR_reason_error_string(code);
+-    err->message = malloc(strlen(msg));
+-    strcpy(err->message, msg);
+-    return err;
++    const char* msg = ERR_reason_error_string(ERR_get_error());
++    return g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED,
++                               msg ? msg : "TLS operation failed");
+ }
+ 
+ static unsigned int tls_server_psk_server_callback(SSL *ssl,
+diff --git i/libfprint/fpi-usb-transfer.c w/libfprint/fpi-usb-transfer.c
+index ac4f60c..9d83831 100644
+--- i/libfprint/fpi-usb-transfer.c
++++ w/libfprint/fpi-usb-transfer.c
+@@ -62,29 +62,6 @@ log_transfer (FpiUsbTransfer *transfer, gboolean submit, GError *error)
+                    transfer->length,
+                    transfer->endpoint);
+         }
+-
+-      if (!submit == !!(transfer->endpoint & FPI_USB_ENDPOINT_IN))
+-        {
+-          g_autoptr(GString) line = NULL;
+-          gssize dump_len;
+-
+-          dump_len = (transfer->endpoint & FPI_USB_ENDPOINT_IN) ? transfer->actual_length : transfer->length;
+-
+-          line = g_string_new ("");
+-          /* Dump the buffer. */
+-          for (gint i = 0; i < dump_len; i++)
+-            {
+-              g_string_append_printf (line, "%02x ", transfer->buffer[i]);
+-              if ((i + 1) % 16 == 0)
+-                {
+-                  g_debug ("%s", line->str);
+-                  g_string_set_size (line, 0);
+-                }
+-            }
+-
+-          if (line->len)
+-            g_debug ("%s", line->str);
+-        }
+     }
+ }
+ 
+diff --git i/libfprint/meson.build w/libfprint/meson.build
+index 005f42f..63a24e9 100644
+--- i/libfprint/meson.build
++++ w/libfprint/meson.build
+@@ -142,7 +142,8 @@ driver_sources = {
+     'goodixtls511' :
+         [ 'drivers/goodixtls/goodix511.c' ],
+     'goodixtls52xd' :
+-        [ 'drivers/goodixtls/goodix52xd.c' ],
++        [ 'drivers/goodixtls/goodix52xd.c',
++          'drivers/goodixtls/goodix52xd_match.c' ],
+     'goodixtls53xd' :
+         [ 'drivers/goodixtls/goodix53xd.c' ],
+ }
+@@ -155,7 +156,8 @@ helper_sources = {
+     'aes3k' :
+         [ 'drivers/aes3k.c' ],
+     'goodixtls' :
+-        [ 'drivers/goodixtls/goodix_proto.c', 'drivers/goodixtls/goodix.c', 'drivers/goodixtls/goodixtls.c' ],
++        [ 'drivers/goodixtls/goodix_proto.c', 'drivers/goodixtls/goodix.c', 'drivers/goodixtls/goodixtls.c',
++          'sigfm/sigfm.c' ],
+     'nss' :
+         [ ],
+     'udev' :
+diff --git i/libfprint/sigfm/sigfm.c w/libfprint/sigfm/sigfm.c
+new file mode 100644
+index 0000000..d225668
+--- /dev/null
++++ w/libfprint/sigfm/sigfm.c
+@@ -0,0 +1,1006 @@
++// SIGFM algorithm for libfprint
++
++// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
++// Copyright (c) 2022 Natasha England-Elbro <ashenglandelbro@protonmail.com>
++// Copyright (c) 2022 Timur Mangliev <tigrmango@gmail.com>
++
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License as published by the Free Software Foundation; either
++// version 2.1 of the License, or (at your option) any later version.
++
++// This library is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++// Lesser General Public License for more details.
++
++// You should have received a copy of the GNU Lesser General Public
++// License along with this library; if not, write to the Free Software
++// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++//
++
++// Self-contained implementation (no OpenCV). CLAHE, SIFT and the brute-force
++// matcher follow OpenCV's algorithms and parameters (imgproc CLAHE,
++// features2d SIFT with a doubled base image, BFMatcher NORM_L2) so keypoints
++// and scores stay comparable with the original OpenCV-based SIGFM.
++
++#include "sigfm.h"
++
++#include <float.h>
++#include <stdint.h>
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifndef M_PI
++#define M_PI 3.14159265358979323846
++#endif
++
++#define DESC_LEN 128
++
++typedef struct {
++  float x, y;
++  float size;
++  float angle;
++  int octave; // OpenCV packing: octave | layer << 8 | sub-layer << 16
++} Keypoint;
++
++struct SigfmImgInfo {
++  int n;
++  Keypoint* kps;
++  float* desc; // n * DESC_LEN
++};
++
++// ---------------------------------------------------------------------------
++// Tuning (same values the OpenCV-based SIGFM used)
++// ---------------------------------------------------------------------------
++
++#define CLAHE_CLIP 4.0
++#define CLAHE_TILES 4
++
++#define SIFT_OCTAVE_LAYERS 3
++#define SIFT_CONTRAST_THRESHOLD 0.04
++#define SIFT_EDGE_THRESHOLD 18.0
++#define SIFT_SIGMA 2.0
++
++#define SIFT_INIT_SIGMA 0.5
++#define SIFT_IMG_BORDER 5
++#define SIFT_MAX_INTERP_STEPS 5
++#define SIFT_ORI_HIST_BINS 36
++#define SIFT_ORI_SIG_FCTR 1.5
++#define SIFT_ORI_RADIUS (3 * SIFT_ORI_SIG_FCTR)
++#define SIFT_ORI_PEAK_RATIO 0.8
++#define SIFT_DESCR_WIDTH 4
++#define SIFT_DESCR_HIST_BINS 8
++#define SIFT_DESCR_SCL_FCTR 3.0
++#define SIFT_DESCR_MAG_THR 0.2
++#define SIFT_INT_DESCR_FCTR 512.0
++
++#define DISTANCE_MATCH 0.85
++#define LENGTH_MATCH 0.05
++#define ANGLE_MATCH 0.05
++#define MIN_MATCH 5
++
++// ---------------------------------------------------------------------------
++// Float images
++// ---------------------------------------------------------------------------
++
++typedef struct {
++  int w, h;
++  float* px;
++} Image;
++
++static Image image_new(int w, int h)
++{
++    Image img = {w, h, calloc((size_t) w * h, sizeof(float))};
++    return img;
++}
++
++#define AT(img, x, y) ((img).px[(y) * (img).w + (x)])
++
++// BORDER_REFLECT_101: ... 2 1 | 0 1 2 ... n-1 | n-2 ...
++static int reflect101(int i, int n)
++{
++    if (n == 1)
++        return 0;
++    while (i < 0 || i >= n) {
++        if (i < 0)
++            i = -i;
++        if (i >= n)
++            i = 2 * n - 2 - i;
++    }
++    return i;
++}
++
++// One separable pass: dst[i] = sum k[t] * src[reflect101(i + t - r)], for
++// `count` lines of `n` samples each, `stride` apart within a line and `step`
++// apart between lines.
++static void blur_pass(const float* src, float* dst, int n, int count,
++                      int stride, int step, const float* k, int r,
++                      const int* idx)
++{
++    for (int l = 0; l < count; l++) {
++        const float* s = src + (size_t) l * step;
++        float* d = dst + (size_t) l * step;
++        for (int i = 0; i < n; i++) {
++            const int* ix = idx + i;
++            // Symmetric kernel: pair up taps t and 2r - t.
++            float acc = k[r] * s[ix[r] * stride];
++            for (int t = 0; t < r; t++)
++                acc += k[t] * (s[ix[t] * stride] + s[ix[2 * r - t] * stride]);
++            d[i * stride] = acc;
++        }
++    }
++}
++
++// cv::GaussianBlur(src, dst, Size(), sigma, sigma) for float images.
++static void gaussian_blur(const Image* src, Image* dst, double sigma)
++{
++    int ksize = ((int) lrint(sigma * 8 + 1)) | 1;
++    int r = ksize / 2;
++    float* k = malloc(ksize * sizeof(float));
++    float* tmp = malloc((size_t) src->w * src->h * sizeof(float));
++    // Reflected source index for every output index + tap offset.
++    int* xidx = malloc((src->w + 2 * r) * sizeof(int));
++    int* yidx = malloc((src->h + 2 * r) * sizeof(int));
++    double sum = 0;
++
++    for (int i = 0; i < ksize; i++) {
++        double x = i - r;
++        k[i] = exp(-x * x / (2 * sigma * sigma));
++        sum += k[i];
++    }
++    for (int i = 0; i < ksize; i++)
++        k[i] /= sum;
++    for (int i = 0; i < src->w + 2 * r; i++)
++        xidx[i] = reflect101(i - r, src->w);
++    for (int i = 0; i < src->h + 2 * r; i++)
++        yidx[i] = reflect101(i - r, src->h);
++
++    blur_pass(src->px, tmp, src->w, src->h, 1, src->w, k, r, xidx);
++    blur_pass(tmp, dst->px, src->h, src->w, src->w, 1, k, r, yidx);
++
++    free(yidx);
++    free(xidx);
++    free(tmp);
++    free(k);
++}
++
++// cv::resize(INTER_LINEAR) to twice the size.
++static Image upscale2(const Image* src)
++{
++    Image dst = image_new(src->w * 2, src->h * 2);
++
++    for (int y = 0; y < dst.h; y++) {
++        float sy = (y + 0.5f) * 0.5f - 0.5f;
++        int y0 = (int) floorf(sy);
++        float fy = sy - y0;
++        if (y0 < 0) {
++            y0 = 0;
++            fy = 0;
++        }
++        if (y0 >= src->h - 1) {
++            y0 = src->h - 1;
++            fy = 0;
++        }
++        int y1 = y0 + (fy > 0);
++        for (int x = 0; x < dst.w; x++) {
++            float sx = (x + 0.5f) * 0.5f - 0.5f;
++            int x0 = (int) floorf(sx);
++            float fx = sx - x0;
++            if (x0 < 0) {
++                x0 = 0;
++                fx = 0;
++            }
++            if (x0 >= src->w - 1) {
++                x0 = src->w - 1;
++                fx = 0;
++            }
++            int x1 = x0 + (fx > 0);
++            AT(dst, x, y) =
++                (AT(*src, x0, y0) * (1 - fx) + AT(*src, x1, y0) * fx) * (1 - fy) +
++                (AT(*src, x0, y1) * (1 - fx) + AT(*src, x1, y1) * fx) * fy;
++        }
++    }
++    return dst;
++}
++
++// cv::resize(INTER_NEAREST) to half the size.
++static Image downscale2(const Image* src)
++{
++    Image dst = image_new(src->w / 2, src->h / 2);
++
++    for (int y = 0; y < dst.h; y++)
++        for (int x = 0; x < dst.w; x++)
++            AT(dst, x, y) = AT(*src, 2 * x, 2 * y);
++    return dst;
++}
++
++// ---------------------------------------------------------------------------
++// CLAHE
++// ---------------------------------------------------------------------------
++
++static unsigned char saturate_u8(double v)
++{
++    long r = lrint(v);
++    return r < 0 ? 0 : r > 255 ? 255 : (unsigned char) r;
++}
++
++// cv::createCLAHE(CLAHE_CLIP, Size(CLAHE_TILES, CLAHE_TILES))->apply(). The
++// image dimensions must be multiples of CLAHE_TILES (OpenCV pads otherwise).
++static int clahe(const SigfmPix* src, int w, int h, unsigned char* dst)
++{
++    const int tw = w / CLAHE_TILES, th = h / CLAHE_TILES;
++    const int tile_area = tw * th;
++    int clip = (int) (CLAHE_CLIP * tile_area / 256);
++    unsigned char lut[CLAHE_TILES][CLAHE_TILES][256];
++
++    if (tw * CLAHE_TILES != w || th * CLAHE_TILES != h)
++        return 0;
++    if (clip < 1)
++        clip = 1;
++
++    for (int ty = 0; ty < CLAHE_TILES; ty++)
++        for (int tx = 0; tx < CLAHE_TILES; tx++) {
++            int hist[256] = {0};
++            for (int y = ty * th; y < (ty + 1) * th; y++)
++                for (int x = tx * tw; x < (tx + 1) * tw; x++)
++                    hist[src[y * w + x]]++;
++
++            int clipped = 0;
++            for (int i = 0; i < 256; i++)
++                if (hist[i] > clip) {
++                    clipped += hist[i] - clip;
++                    hist[i] = clip;
++                }
++            int batch = clipped / 256;
++            int residual = clipped - batch * 256;
++            for (int i = 0; i < 256; i++)
++                hist[i] += batch;
++            if (residual > 0) {
++                int step = 256 / residual > 1 ? 256 / residual : 1;
++                for (int i = 0; i < 256 && residual > 0; i += step, residual--)
++                    hist[i]++;
++            }
++
++            const double scale = 255.0 / tile_area;
++            int sum = 0;
++            for (int i = 0; i < 256; i++) {
++                sum += hist[i];
++                lut[ty][tx][i] = saturate_u8(sum * scale);
++            }
++        }
++
++    for (int y = 0; y < h; y++) {
++        float tyf = (float) y / th - 0.5f;
++        int ty1 = (int) floorf(tyf), ty2 = ty1 + 1;
++        float ya = tyf - ty1;
++        if (ty1 < 0)
++            ty1 = 0;
++        if (ty2 > CLAHE_TILES - 1)
++            ty2 = CLAHE_TILES - 1;
++        for (int x = 0; x < w; x++) {
++            float txf = (float) x / tw - 0.5f;
++            int tx1 = (int) floorf(txf), tx2 = tx1 + 1;
++            float xa = txf - tx1;
++            if (tx1 < 0)
++                tx1 = 0;
++            if (tx2 > CLAHE_TILES - 1)
++                tx2 = CLAHE_TILES - 1;
++            int v = src[y * w + x];
++            float res =
++                (lut[ty1][tx1][v] * (1 - xa) + lut[ty1][tx2][v] * xa) * (1 - ya) +
++                (lut[ty2][tx1][v] * (1 - xa) + lut[ty2][tx2][v] * xa) * ya;
++            dst[y * w + x] = saturate_u8(res);
++        }
++    }
++    return 1;
++}
++
++// ---------------------------------------------------------------------------
++// SIFT
++// ---------------------------------------------------------------------------
++
++typedef struct {
++  int n_octaves;
++  Image* gauss; // n_octaves * (SIFT_OCTAVE_LAYERS + 3)
++  Image* dog;   // n_octaves * (SIFT_OCTAVE_LAYERS + 2)
++  // Gradient magnitude and orientation (degrees) of the Gaussian images
++  // keypoints can live on (layers 1..SIFT_OCTAVE_LAYERS), indexed like gauss.
++  Image* mag;
++  Image* ori;
++} Pyramid;
++
++#define GAUSS(p, o, i) ((p)->gauss[(o) * (SIFT_OCTAVE_LAYERS + 3) + (i)])
++#define DOG(p, o, i) ((p)->dog[(o) * (SIFT_OCTAVE_LAYERS + 2) + (i)])
++#define MAG(p, o, i) ((p)->mag[(o) * (SIFT_OCTAVE_LAYERS + 3) + (i)])
++#define ORI(p, o, i) ((p)->ori[(o) * (SIFT_OCTAVE_LAYERS + 3) + (i)])
++
++typedef struct {
++  Keypoint* v;
++  int n, cap;
++} KeypointArray;
++
++static void kp_push(KeypointArray* a, Keypoint kp)
++{
++    if (a->n == a->cap) {
++        a->cap = a->cap ? a->cap * 2 : 64;
++        a->v = realloc(a->v, a->cap * sizeof(Keypoint));
++    }
++    a->v[a->n++] = kp;
++}
++
++// Degrees in [0, 360), like cv::fastAtan2.
++static float atan2_deg(float y, float x)
++{
++    float a = atan2f(y, x) * (float) (180.0 / M_PI);
++    return a < 0 ? a + 360 : a;
++}
++
++static void build_pyramid(const Image* base, Pyramid* p)
++{
++    const int layers = SIFT_OCTAVE_LAYERS;
++    double sig[SIFT_OCTAVE_LAYERS + 3];
++    double k = pow(2.0, 1.0 / layers);
++    int min_dim = base->w < base->h ? base->w : base->h;
++
++    // Doubled base image: firstOctave = -1.
++    p->n_octaves = (int) lrint(log((double) min_dim) / log(2.0) - 2) + 1;
++    p->gauss = calloc(p->n_octaves * (layers + 3), sizeof(Image));
++    p->dog = calloc(p->n_octaves * (layers + 2), sizeof(Image));
++
++    sig[0] = SIFT_SIGMA;
++    for (int i = 1; i < layers + 3; i++) {
++        double sig_prev = pow(k, (double) (i - 1)) * SIFT_SIGMA;
++        double sig_total = sig_prev * k;
++        sig[i] = sqrt(sig_total * sig_total - sig_prev * sig_prev);
++    }
++
++    for (int o = 0; o < p->n_octaves; o++)
++        for (int i = 0; i < layers + 3; i++) {
++            Image* dst = &GAUSS(p, o, i);
++            if (o == 0 && i == 0) {
++                *dst = image_new(base->w, base->h);
++                memcpy(dst->px, base->px, (size_t) base->w * base->h * sizeof(float));
++            }
++            else if (i == 0)
++                *dst = downscale2(&GAUSS(p, o - 1, layers));
++            else {
++                const Image* src = &GAUSS(p, o, i - 1);
++                *dst = image_new(src->w, src->h);
++                gaussian_blur(src, dst, sig[i]);
++            }
++        }
++
++    // Gradients, computed once here instead of per keypoint sample. Only
++    // interior pixels are ever read.
++    p->mag = calloc(p->n_octaves * (layers + 3), sizeof(Image));
++    p->ori = calloc(p->n_octaves * (layers + 3), sizeof(Image));
++    for (int o = 0; o < p->n_octaves; o++)
++        for (int i = 1; i <= layers; i++) {
++            const Image* g = &GAUSS(p, o, i);
++            Image* mag = &MAG(p, o, i);
++            Image* ori = &ORI(p, o, i);
++            *mag = image_new(g->w, g->h);
++            *ori = image_new(g->w, g->h);
++            for (int y = 1; y < g->h - 1; y++)
++                for (int x = 1; x < g->w - 1; x++) {
++                    float dx = AT(*g, x + 1, y) - AT(*g, x - 1, y);
++                    float dy = AT(*g, x, y - 1) - AT(*g, x, y + 1);
++                    AT(*mag, x, y) = sqrtf(dx * dx + dy * dy);
++                    AT(*ori, x, y) = atan2_deg(dy, dx);
++                }
++        }
++
++    for (int o = 0; o < p->n_octaves; o++)
++        for (int i = 0; i < layers + 2; i++) {
++            const Image* a = &GAUSS(p, o, i);
++            const Image* b = &GAUSS(p, o, i + 1);
++            Image* d = &DOG(p, o, i);
++            *d = image_new(a->w, a->h);
++            for (int j = 0; j < a->w * a->h; j++)
++                d->px[j] = b->px[j] - a->px[j];
++        }
++}
++
++static void free_pyramid(Pyramid* p)
++{
++    for (int i = 0; i < p->n_octaves * (SIFT_OCTAVE_LAYERS + 3); i++) {
++        free(p->gauss[i].px);
++        free(p->mag[i].px);
++        free(p->ori[i].px);
++    }
++    free(p->mag);
++    free(p->ori);
++    for (int i = 0; i < p->n_octaves * (SIFT_OCTAVE_LAYERS + 2); i++)
++        free(p->dog[i].px);
++    free(p->gauss);
++    free(p->dog);
++}
++
++// Solve the 3x3 system H x = b (Gaussian elimination, partial pivoting).
++static int solve3(double H[3][3], const double b[3], double x[3])
++{
++    double a[3][4];
++
++    for (int i = 0; i < 3; i++) {
++        for (int j = 0; j < 3; j++)
++            a[i][j] = H[i][j];
++        a[i][3] = b[i];
++    }
++    for (int c = 0; c < 3; c++) {
++        int piv = c;
++        for (int r = c + 1; r < 3; r++)
++            if (fabs(a[r][c]) > fabs(a[piv][c]))
++                piv = r;
++        if (fabs(a[piv][c]) < DBL_EPSILON)
++            return 0;
++        if (piv != c)
++            for (int j = 0; j < 4; j++) {
++                double t = a[c][j];
++                a[c][j] = a[piv][j];
++                a[piv][j] = t;
++            }
++        for (int r = c + 1; r < 3; r++) {
++            double f = a[r][c] / a[c][c];
++            for (int j = c; j < 4; j++)
++                a[r][j] -= f * a[c][j];
++        }
++    }
++    for (int r = 2; r >= 0; r--) {
++        double s = a[r][3];
++        for (int j = r + 1; j < 3; j++)
++            s -= a[r][j] * x[j];
++        x[r] = s / a[r][r];
++    }
++    return 1;
++}
++
++// Refine an extremum's position by fitting a quadratic, and reject low
++// contrast and edge responses (OpenCV adjustLocalExtrema()).
++static int adjust_local_extrema(const Pyramid* p, Keypoint* kp, int o,
++                                int* layer, int* r, int* c)
++{
++    const double img_scale = 1.0 / 255;
++    const double deriv_scale = img_scale * 0.5;
++    const double second_deriv_scale = img_scale;
++    const double cross_deriv_scale = img_scale * 0.25;
++    double xi = 0, xr = 0, xc = 0, contr;
++    int i;
++
++    for (i = 0; i < SIFT_MAX_INTERP_STEPS; i++) {
++        const Image* img = &DOG(p, o, *layer);
++        const Image* prev = &DOG(p, o, *layer - 1);
++        const Image* next = &DOG(p, o, *layer + 1);
++        int y = *r, x = *c;
++
++        double dD[3] = {
++            (AT(*img, x + 1, y) - AT(*img, x - 1, y)) * deriv_scale,
++            (AT(*img, x, y + 1) - AT(*img, x, y - 1)) * deriv_scale,
++            (AT(*next, x, y) - AT(*prev, x, y)) * deriv_scale,
++        };
++        double v2 = (double) AT(*img, x, y) * 2;
++        double dxx = (AT(*img, x + 1, y) + AT(*img, x - 1, y) - v2) * second_deriv_scale;
++        double dyy = (AT(*img, x, y + 1) + AT(*img, x, y - 1) - v2) * second_deriv_scale;
++        double dss = (AT(*next, x, y) + AT(*prev, x, y) - v2) * second_deriv_scale;
++        double dxy = (AT(*img, x + 1, y + 1) - AT(*img, x - 1, y + 1) -
++                      AT(*img, x + 1, y - 1) + AT(*img, x - 1, y - 1)) *
++                     cross_deriv_scale;
++        double dxs = (AT(*next, x + 1, y) - AT(*next, x - 1, y) -
++                      AT(*prev, x + 1, y) + AT(*prev, x - 1, y)) *
++                     cross_deriv_scale;
++        double dys = (AT(*next, x, y + 1) - AT(*next, x, y - 1) -
++                      AT(*prev, x, y + 1) + AT(*prev, x, y - 1)) *
++                     cross_deriv_scale;
++        double H[3][3] = {{dxx, dxy, dxs}, {dxy, dyy, dys}, {dxs, dys, dss}};
++        double X[3];
++
++        if (!solve3(H, dD, X))
++            return 0;
++        xi = -X[2];
++        xr = -X[1];
++        xc = -X[0];
++
++        if (fabs(xi) < 0.5 && fabs(xr) < 0.5 && fabs(xc) < 0.5)
++            break;
++        if (fabs(xi) > (double) (INT32_MAX / 3) || fabs(xr) > (double) (INT32_MAX / 3) ||
++            fabs(xc) > (double) (INT32_MAX / 3))
++            return 0;
++
++        *c += (int) lrint(xc);
++        *r += (int) lrint(xr);
++        *layer += (int) lrint(xi);
++
++        if (*layer < 1 || *layer > SIFT_OCTAVE_LAYERS || *c < SIFT_IMG_BORDER ||
++            *c >= img->w - SIFT_IMG_BORDER || *r < SIFT_IMG_BORDER ||
++            *r >= img->h - SIFT_IMG_BORDER)
++            return 0;
++    }
++    if (i >= SIFT_MAX_INTERP_STEPS)
++        return 0;
++
++    {
++        const Image* img = &DOG(p, o, *layer);
++        const Image* prev = &DOG(p, o, *layer - 1);
++        const Image* next = &DOG(p, o, *layer + 1);
++        int y = *r, x = *c;
++        double dD[3] = {
++            (AT(*img, x + 1, y) - AT(*img, x - 1, y)) * deriv_scale,
++            (AT(*img, x, y + 1) - AT(*img, x, y - 1)) * deriv_scale,
++            (AT(*next, x, y) - AT(*prev, x, y)) * deriv_scale,
++        };
++        double t = dD[0] * xc + dD[1] * xr + dD[2] * xi;
++
++        contr = AT(*img, x, y) * img_scale + t * 0.5;
++        if (fabs(contr) * SIFT_OCTAVE_LAYERS < SIFT_CONTRAST_THRESHOLD)
++            return 0;
++
++        double v2 = AT(*img, x, y) * 2.0;
++        double dxx = (AT(*img, x + 1, y) + AT(*img, x - 1, y) - v2) * second_deriv_scale;
++        double dyy = (AT(*img, x, y + 1) + AT(*img, x, y - 1) - v2) * second_deriv_scale;
++        double dxy = (AT(*img, x + 1, y + 1) - AT(*img, x - 1, y + 1) -
++                      AT(*img, x + 1, y - 1) + AT(*img, x - 1, y - 1)) *
++                     cross_deriv_scale;
++        double tr = dxx + dyy;
++        double det = dxx * dyy - dxy * dxy;
++
++        if (det <= 0 || tr * tr * SIFT_EDGE_THRESHOLD >=
++                            (SIFT_EDGE_THRESHOLD + 1) * (SIFT_EDGE_THRESHOLD + 1) * det)
++            return 0;
++    }
++
++    kp->x = (float) ((*c + xc) * (1 << o));
++    kp->y = (float) ((*r + xr) * (1 << o));
++    kp->octave = o + (*layer << 8) + ((int) lrint((xi + 0.5) * 255) << 16);
++    kp->size = (float) (SIFT_SIGMA * pow(2.0, (*layer + xi) / SIFT_OCTAVE_LAYERS) *
++                        (1 << o) * 2);
++    return 1;
++}
++
++static float orientation_hist(const Image* mag_img, const Image* ori_img,
++                              int px, int py, int radius, float sigma,
++                              float* hist)
++{
++    const int n = SIFT_ORI_HIST_BINS;
++    float temp[SIFT_ORI_HIST_BINS + 4] = {0};
++    float* t = temp + 2;
++    const float expf_scale = -1.f / (2.f * sigma * sigma);
++
++    for (int i = -radius; i <= radius; i++) {
++        int y = py + i;
++        if (y <= 0 || y >= mag_img->h - 1)
++            continue;
++        for (int j = -radius; j <= radius; j++) {
++            int x = px + j;
++            if (x <= 0 || x >= mag_img->w - 1)
++                continue;
++            float w = expf((i * i + j * j) * expf_scale);
++            float ori = AT(*ori_img, x, y);
++            float mag = AT(*mag_img, x, y);
++            int bin = (int) lrintf((n / 360.f) * ori);
++            if (bin >= n)
++                bin -= n;
++            if (bin < 0)
++                bin += n;
++            t[bin] += w * mag;
++        }
++    }
++
++    t[-1] = t[n - 1];
++    t[-2] = t[n - 2];
++    t[n] = t[0];
++    t[n + 1] = t[1];
++    float maxval = 0;
++    for (int i = 0; i < n; i++) {
++        hist[i] = (t[i - 2] + t[i + 2]) * (1.f / 16) +
++                  (t[i - 1] + t[i + 1]) * (4.f / 16) + t[i] * (6.f / 16);
++        if (hist[i] > maxval)
++            maxval = hist[i];
++    }
++    return maxval;
++}
++
++static void find_extrema(const Pyramid* p, KeypointArray* out)
++{
++    const int threshold =
++        (int) floor(0.5 * SIFT_CONTRAST_THRESHOLD / SIFT_OCTAVE_LAYERS * 255);
++    const int n = SIFT_ORI_HIST_BINS;
++    float hist[SIFT_ORI_HIST_BINS];
++
++    for (int o = 0; o < p->n_octaves; o++)
++        for (int i = 1; i <= SIFT_OCTAVE_LAYERS; i++) {
++            const Image* img = &DOG(p, o, i);
++            const Image* prev = &DOG(p, o, i - 1);
++            const Image* next = &DOG(p, o, i + 1);
++
++            for (int r = SIFT_IMG_BORDER; r < img->h - SIFT_IMG_BORDER; r++)
++                for (int c = SIFT_IMG_BORDER; c < img->w - SIFT_IMG_BORDER; c++) {
++                    float val = AT(*img, c, r);
++                    int is_ext = fabsf(val) > threshold;
++
++                    for (int dz = -1; is_ext && dz <= 1; dz++) {
++                        const Image* s = dz < 0 ? prev : dz > 0 ? next : img;
++                        for (int dy = -1; is_ext && dy <= 1; dy++)
++                            for (int dx = -1; is_ext && dx <= 1; dx++) {
++                                if (!dz && !dy && !dx)
++                                    continue;
++                                float v = AT(*s, c + dx, r + dy);
++                                is_ext = val > 0 ? val >= v : val <= v;
++                            }
++                    }
++                    if (!is_ext)
++                        continue;
++
++                    Keypoint kp;
++                    int r1 = r, c1 = c, layer = i;
++                    if (!adjust_local_extrema(p, &kp, o, &layer, &r1, &c1))
++                        continue;
++
++                    float scl_octv = kp.size * 0.5f / (1 << o);
++                    float omax = orientation_hist(
++                        &MAG(p, o, layer), &ORI(p, o, layer), c1, r1,
++                        (int) lrintf(SIFT_ORI_RADIUS * scl_octv),
++                        SIFT_ORI_SIG_FCTR * scl_octv, hist);
++                    float mag_thr = omax * SIFT_ORI_PEAK_RATIO;
++
++                    for (int j = 0; j < n; j++) {
++                        int l = j > 0 ? j - 1 : n - 1;
++                        int r2 = j < n - 1 ? j + 1 : 0;
++                        if (hist[j] > hist[l] && hist[j] > hist[r2] &&
++                            hist[j] >= mag_thr) {
++                            float bin = j + 0.5f * (hist[l] - hist[r2]) /
++                                                (hist[l] - 2 * hist[j] + hist[r2]);
++                            bin = bin < 0 ? n + bin : bin >= n ? bin - n : bin;
++                            kp.angle = 360.f - (360.f / n) * bin;
++                            if (fabsf(kp.angle - 360.f) < FLT_EPSILON)
++                                kp.angle = 0;
++                            kp_push(out, kp);
++                        }
++                    }
++                }
++        }
++}
++
++static void calc_descriptor(const Image* mag_img, const Image* ori_img,
++                            float ptx, float pty, float ori, float scl,
++                            float* dst)
++{
++    const int d = SIFT_DESCR_WIDTH, n = SIFT_DESCR_HIST_BINS;
++    int px = (int) lrintf(ptx), py = (int) lrintf(pty);
++    float cos_t = cosf(ori * (float) (M_PI / 180));
++    float sin_t = sinf(ori * (float) (M_PI / 180));
++    const float bins_per_rad = n / 360.f;
++    const float exp_scale = -1.f / (d * d * 0.5f);
++    float hist_width = SIFT_DESCR_SCL_FCTR * scl;
++    int radius = (int) lrintf(hist_width * 1.4142135623730951f * (d + 1) * 0.5f);
++    float hist[(SIFT_DESCR_WIDTH + 2) * (SIFT_DESCR_WIDTH + 2) *
++               (SIFT_DESCR_HIST_BINS + 2)] = {0};
++
++    {
++        double diag = sqrt((double) mag_img->w * mag_img->w +
++                           (double) mag_img->h * mag_img->h);
++        if (radius > diag)
++            radius = (int) diag;
++    }
++    cos_t /= hist_width;
++    sin_t /= hist_width;
++
++    // Only samples strictly inside the image contribute (below); skip the
++    // rest of the window up front, it is mostly outside for large keypoints.
++    const int i_min = radius < py - 1 ? -radius : 1 - py;
++    const int i_max = radius < mag_img->h - 2 - py ? radius : mag_img->h - 2 - py;
++    const int j_min = radius < px - 1 ? -radius : 1 - px;
++    const int j_max = radius < mag_img->w - 2 - px ? radius : mag_img->w - 2 - px;
++
++    // The sample weight exp((c_rot^2 + r_rot^2) * exp_scale) only depends on
++    // the rotation-invariant distance (i^2 + j^2) / hist_width^2, so it
++    // separates into per-row and per-column factors.
++    float* wexp = malloc((2 * radius + 1) * sizeof(float));
++    for (int t = -radius; t <= radius; t++)
++        wexp[t + radius] = expf(t * t * exp_scale / (hist_width * hist_width));
++
++    for (int i = i_min; i <= i_max; i++)
++        for (int j = j_min; j <= j_max; j++) {
++            float c_rot = j * cos_t - i * sin_t;
++            float r_rot = j * sin_t + i * cos_t;
++            float rbin = r_rot + d / 2 - 0.5f;
++            float cbin = c_rot + d / 2 - 0.5f;
++            int r = py + i, c = px + j;
++
++            if (!(rbin > -1 && rbin < d && cbin > -1 && cbin < d && r > 0 &&
++                  r < mag_img->h - 1 && c > 0 && c < mag_img->w - 1))
++                continue;
++
++            float w = wexp[i + radius] * wexp[j + radius];
++            float obin = (AT(*ori_img, c, r) - ori) * bins_per_rad;
++            float mag = AT(*mag_img, c, r) * w;
++
++            int r0 = (int) floorf(rbin);
++            int c0 = (int) floorf(cbin);
++            int o0 = (int) floorf(obin);
++            rbin -= r0;
++            cbin -= c0;
++            obin -= o0;
++            if (o0 < 0)
++                o0 += n;
++            if (o0 >= n)
++                o0 -= n;
++
++            float v_r1 = mag * rbin, v_r0 = mag - v_r1;
++            float v_rc11 = v_r1 * cbin, v_rc10 = v_r1 - v_rc11;
++            float v_rc01 = v_r0 * cbin, v_rc00 = v_r0 - v_rc01;
++            float v_rco111 = v_rc11 * obin, v_rco110 = v_rc11 - v_rco111;
++            float v_rco101 = v_rc10 * obin, v_rco100 = v_rc10 - v_rco101;
++            float v_rco011 = v_rc01 * obin, v_rco010 = v_rc01 - v_rco011;
++            float v_rco001 = v_rc00 * obin, v_rco000 = v_rc00 - v_rco001;
++
++            int idx = ((r0 + 1) * (d + 2) + c0 + 1) * (n + 2) + o0;
++            hist[idx] += v_rco000;
++            hist[idx + 1] += v_rco001;
++            hist[idx + (n + 2)] += v_rco010;
++            hist[idx + (n + 3)] += v_rco011;
++            hist[idx + (d + 2) * (n + 2)] += v_rco100;
++            hist[idx + (d + 2) * (n + 2) + 1] += v_rco101;
++            hist[idx + (d + 3) * (n + 2)] += v_rco110;
++            hist[idx + (d + 3) * (n + 2) + 1] += v_rco111;
++        }
++
++    free(wexp);
++
++    for (int i = 0; i < d; i++)
++        for (int j = 0; j < d; j++) {
++            int idx = ((i + 1) * (d + 2) + (j + 1)) * (n + 2);
++            hist[idx] += hist[idx + n];
++            hist[idx + 1] += hist[idx + n + 1];
++            for (int k = 0; k < n; k++)
++                dst[(i * d + j) * n + k] = hist[idx + k];
++        }
++
++    const int len = d * d * n;
++    float nrm2 = 0;
++    for (int k = 0; k < len; k++)
++        nrm2 += dst[k] * dst[k];
++    float thr = sqrtf(nrm2) * SIFT_DESCR_MAG_THR;
++    nrm2 = 0;
++    for (int k = 0; k < len; k++) {
++        if (dst[k] > thr)
++            dst[k] = thr;
++        nrm2 += dst[k] * dst[k];
++    }
++    nrm2 = SIFT_INT_DESCR_FCTR / fmaxf(sqrtf(nrm2), FLT_EPSILON);
++    for (int k = 0; k < len; k++)
++        dst[k] = saturate_u8(dst[k] * nrm2);
++}
++
++static int kp_cmp(const void* a, const void* b)
++{
++    const Keypoint* k1 = a;
++    const Keypoint* k2 = b;
++
++    if (k1->x != k2->x)
++        return k1->x < k2->x ? -1 : 1;
++    if (k1->y != k2->y)
++        return k1->y < k2->y ? -1 : 1;
++    if (k1->size != k2->size)
++        return k1->size > k2->size ? -1 : 1;
++    if (k1->angle != k2->angle)
++        return k1->angle < k2->angle ? -1 : 1;
++    return 0;
++}
++
++SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height)
++{
++    SigfmImgInfo* info = calloc(1, sizeof(SigfmImgInfo));
++    unsigned char* enhanced = malloc((size_t) width * height);
++    Image img = image_new(width, height);
++    KeypointArray kps = {0};
++    Pyramid pyr;
++
++    // Enhance local contrast for better SIFT detection.
++    if (!clahe(pix, width, height, enhanced))
++        memcpy(enhanced, pix, (size_t) width * height);
++    for (int i = 0; i < width * height; i++)
++        img.px[i] = enhanced[i];
++    free(enhanced);
++
++    // Base image: doubled, blurred to SIFT_SIGMA assuming the input already
++    // has SIFT_INIT_SIGMA.
++    Image base = upscale2(&img);
++    free(img.px);
++    {
++        double sig_diff = sqrt(fmax(SIFT_SIGMA * SIFT_SIGMA -
++                                        SIFT_INIT_SIGMA * SIFT_INIT_SIGMA * 4,
++                                    0.01));
++        gaussian_blur(&base, &base, sig_diff);
++    }
++
++    build_pyramid(&base, &pyr);
++    free(base.px);
++    find_extrema(&pyr, &kps);
++
++    // KeyPointsFilter::removeDuplicatedSorted()
++    if (kps.n > 1) {
++        qsort(kps.v, kps.n, sizeof(Keypoint), kp_cmp);
++        int j = 0;
++        for (int i = 1; i < kps.n; i++)
++            if (kps.v[i].x != kps.v[j].x || kps.v[i].y != kps.v[j].y ||
++                kps.v[i].size != kps.v[j].size || kps.v[i].angle != kps.v[j].angle)
++                kps.v[++j] = kps.v[i];
++        kps.n = j + 1;
++    }
++
++    info->n = kps.n;
++    info->kps = kps.v;
++    info->desc = calloc((size_t) (kps.n ? kps.n : 1) * DESC_LEN, sizeof(float));
++    for (int i = 0; i < kps.n; i++) {
++        Keypoint* kp = &info->kps[i];
++        int o = kp->octave & 255;
++        int layer = (kp->octave >> 8) & 255;
++        float angle = 360.f - kp->angle;
++        if (fabsf(angle - 360.f) < FLT_EPSILON)
++            angle = 0;
++        // Keypoints were found on the doubled image (octave index o there
++        // is octave o - 1 of the input).
++        float scale = 1.f / (1 << o);
++        calc_descriptor(&MAG(&pyr, o, layer), &ORI(&pyr, o, layer),
++                        kp->x * scale, kp->y * scale,
++                        angle, kp->size * scale * 0.5f,
++                        info->desc + (size_t) i * DESC_LEN);
++        kp->x *= 0.5f;
++        kp->y *= 0.5f;
++        kp->size *= 0.5f;
++    }
++    free_pyramid(&pyr);
++    return info;
++}
++
++void sigfm_free_info(SigfmImgInfo* info)
++{
++    if (!info)
++        return;
++    free(info->kps);
++    free(info->desc);
++    free(info);
++}
++
++int sigfm_keypoints_count(SigfmImgInfo* info) { return info->n; }
++
++// ---------------------------------------------------------------------------
++// Matching
++// ---------------------------------------------------------------------------
++
++typedef struct {
++  int x1, y1, x2, y2;
++} Match;
++
++typedef struct {
++  double cos, sin;
++} Angle;
++
++static int match_cmp(const void* a, const void* b)
++{
++    const Match* m1 = a;
++    const Match* m2 = b;
++
++    if (m1->y1 != m2->y1)
++        return m1->y1 < m2->y1 ? -1 : 1;
++    if (m1->x1 != m2->x1)
++        return m1->x1 < m2->x1 ? -1 : 1;
++    if (m1->y2 != m2->y2)
++        return m1->y2 < m2->y2 ? -1 : 1;
++    if (m1->x2 != m2->x2)
++        return m1->x2 < m2->x2 ? -1 : 1;
++    return 0;
++}
++
++static float l2(const float* a, const float* b)
++{
++    float s = 0;
++    for (int k = 0; k < DESC_LEN; k++) {
++        float d = a[k] - b[k];
++        s += d * d;
++    }
++    return sqrtf(s);
++}
++
++// Ratio-test matches of frame keypoints against enrolled ones, as integer
++// point pairs, sorted and deduplicated. Returns the number of ratio-test
++// matches before deduplication; *out holds *n_out unique ones.
++static int ratio_matches(SigfmImgInfo* frame, SigfmImgInfo* enrolled,
++                         Match** out, int* n_out)
++{
++    Match* m = malloc((size_t) (frame->n ? frame->n : 1) * sizeof(Match));
++    int nb = 0;
++
++    for (int i = 0; i < frame->n; i++) {
++        float d1 = INFINITY, d2 = INFINITY;
++        int best = -1;
++        for (int j = 0; j < enrolled->n; j++) {
++            float d = l2(frame->desc + (size_t) i * DESC_LEN,
++                         enrolled->desc + (size_t) j * DESC_LEN);
++            if (d < d1) {
++                d2 = d1;
++                d1 = d;
++                best = j;
++            }
++            else if (d < d2)
++                d2 = d;
++        }
++        if (best < 0 || enrolled->n < 2)
++            continue;
++        if (d1 < DISTANCE_MATCH * d2) {
++            m[nb].x1 = (int) lrintf(frame->kps[i].x);
++            m[nb].y1 = (int) lrintf(frame->kps[i].y);
++            m[nb].x2 = (int) lrintf(enrolled->kps[best].x);
++            m[nb].y2 = (int) lrintf(enrolled->kps[best].y);
++            nb++;
++        }
++    }
++
++    int n = 0;
++    if (nb > 0) {
++        qsort(m, nb, sizeof(Match), match_cmp);
++        n = 1;
++        for (int i = 1; i < nb; i++)
++            if (match_cmp(&m[i], &m[n - 1]) != 0)
++                m[n++] = m[i];
++    }
++    *out = m;
++    *n_out = n;
++    return nb;
++}
++
++int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
++{
++    Match* matches;
++    int n;
++    int nb_matched = ratio_matches(frame, enrolled, &matches, &n);
++
++    if (nb_matched < MIN_MATCH) {
++        free(matches);
++        return 0;
++    }
++
++    Angle* angles = NULL;
++    size_t n_angles = 0, cap = 0;
++    for (int j = 0; j < n; j++)
++        for (int k = j + 1; k < n; k++) {
++            int v1x = matches[j].x1 - matches[k].x1;
++            int v1y = matches[j].y1 - matches[k].y1;
++            int v2x = matches[j].x2 - matches[k].x2;
++            int v2y = matches[j].y2 - matches[k].y2;
++            double len1 = sqrt((double) v1x * v1x + (double) v1y * v1y);
++            double len2 = sqrt((double) v2x * v2x + (double) v2y * v2y);
++
++            if (1 - fmin(len1, len2) / fmax(len1, len2) <= LENGTH_MATCH) {
++                double product = len1 * len2;
++                if (n_angles == cap) {
++                    cap = cap ? cap * 2 : 64;
++                    angles = realloc(angles, cap * sizeof(Angle));
++                }
++                angles[n_angles].cos =
++                    M_PI / 2 + asin((v1x * v2x + v1y * v2y) / product);
++                angles[n_angles].sin = acos((v1x * v2y - v1y * v2x) / product);
++                n_angles++;
++            }
++        }
++    free(matches);
++
++    if (n_angles < MIN_MATCH) {
++        free(angles);
++        return 0;
++    }
++
++    int count = 0;
++    for (size_t j = 0; j < n_angles; j++)
++        for (size_t k = j + 1; k < n_angles; k++)
++            if (1 - fmin(angles[j].sin, angles[k].sin) /
++                        fmax(angles[j].sin, angles[k].sin) <=
++                    ANGLE_MATCH &&
++                1 - fmin(angles[j].cos, angles[k].cos) /
++                        fmax(angles[j].cos, angles[k].cos) <=
++                    ANGLE_MATCH)
++                count++;
++    free(angles);
++    return count;
++}
+diff --git i/libfprint/sigfm/sigfm.h w/libfprint/sigfm/sigfm.h
+new file mode 100644
+index 0000000..5af3ede
+--- /dev/null
++++ w/libfprint/sigfm/sigfm.h
+@@ -0,0 +1,68 @@
++// SIGFM algorithm for libfprint
++
++// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
++// Copyright (c) 2022 Natasha England-Elbro <ashenglandelbro@protonmail.com>
++// Copyright (c) 2022 Timur Mangliev <tigrmango@gmail.com>
++
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License as published by the Free Software Foundation; either
++// version 2.1 of the License, or (at your option) any later version.
++
++// This library is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++// Lesser General Public License for more details.
++
++// You should have received a copy of the GNU Lesser General Public
++// License along with this library; if not, write to the Free Software
++// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++//
++
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef unsigned char SigfmPix;
++
++/**
++ * @brief Keypoints and descriptors of one image, used for matching
++ * @details Get one from sigfm_extract() and release it with sigfm_free_info()
++ */
++typedef struct SigfmImgInfo SigfmImgInfo;
++
++/**
++ * @brief Extract SIFT keypoints and descriptors from a grayscale image
++ *
++ * @param pix Pixels of the image, width * height bytes, row-major
++ * @param width Width of the image
++ * @param height Height of the image
++ * @return SigfmImgInfo* Info to pass to sigfm_match_score()
++ */
++SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height);
++
++/**
++ * @brief Destroy an SigfmImgInfo
++ */
++void sigfm_free_info(SigfmImgInfo* info);
++
++/**
++ * @brief Score how closely a frame matches another
++ *
++ * @param frame Print to be checked
++ * @param enrolled Canonical print to verify against
++ * @return int Score of how closely they match, 0 means always reject
++ */
++int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled);
++
++/**
++ * @brief Keypoints for an image. Low keypoints generally means the image is
++ * low quality for matching
++ */
++int sigfm_keypoints_count(SigfmImgInfo* info);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git i/meson.build w/meson.build
+index ba3a6ca..6205562 100644
+--- i/meson.build
++++ w/meson.build
+@@ -15,7 +15,7 @@ libfprint_conf = configuration_data()
+ cc = meson.get_compiler('c')
+ cpp = meson.get_compiler('cpp')
+ host_system = host_machine.system()
+-glib_min_version = '2.56'
++glib_min_version = '2.68'
+ 
+ glib_version_def = 'GLIB_VERSION_@0@_@1@'.format(
+     glib_min_version.split('.')[0], glib_min_version.split('.')[1])
